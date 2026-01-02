@@ -1,0 +1,1 @@
+go run ./cmd/node --config ./configs/node1.yaml

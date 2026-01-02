@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/leducphong21/mpc-core/internal/api"
+	"github.com/leducphong21/mpc-core/internal/p2p"
 	"github.com/sirupsen/logrus"
 
 	"github.com/leducphong21/mpc-core/internal/config"
@@ -63,6 +66,38 @@ func main() {
 	}
 	log.SetLevel(level)
 
+	log.WithFields(logrus.Fields{
+		"node_id":  cfg.Node.ID,
+		"p2p_port": cfg.P2P.Port,
+		"api_port": cfg.API.Port,
+		"data_dir": cfg.Storage.DataDir,
+	}).Info("Starting MPC Wallet Node")
+
+	// Tạo context
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Khởi tạo mạng P2P
+	keyFile := filepath.Join(cfg.Storage.DataDir, cfg.Node.KeyFile)
+	p2pHost, err := p2p.NewP2PHost(ctx, &cfg.P2P, cfg.Node.ID, keyFile)
+	if err != nil {
+		log.WithError(err).Fatal("Failed to initialize P2P host")
+	}
+	defer p2pHost.Stop()
+
+	// Khởi động dịch vụ P2P
+	if err := p2pHost.Start(); err != nil {
+		log.WithError(err).Fatal("Failed to start P2P host")
+	}
+
+	// Tạo trình quản lý tin nhắn
+	msgManager := p2p.NewMessageManager(p2pHost)
+	if err := msgManager.Start(); err != nil {
+		log.WithError(err).Fatal("Failed to start message manager")
+	}
+	defer msgManager.Stop()
+
+	//Khơi động máy chủ API
 	apiServer := api.NewServer(&cfg.API)
 	if err := apiServer.Start(); err != nil {
 		log.WithError(err).Fatal("Failed to start API server")
