@@ -5,6 +5,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/leducphong21/mpc-core/internal/api"
 	"github.com/sirupsen/logrus"
 
 	"github.com/leducphong21/mpc-core/internal/config"
@@ -62,4 +63,9 @@ func main() {
 	}
 	log.SetLevel(level)
 
+	apiServer := api.NewServer(&cfg.API)
+	if err := apiServer.Start(); err != nil {
+		log.WithError(err).Fatal("Failed to start API server")
+	}
+	defer apiServer.Stop()
 }
