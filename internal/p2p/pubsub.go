@@ -130,8 +130,11 @@ func (psm *PubSubManager) Stop() error {
 		psm.log.WithField("topic", name).Debug("Unsubscribed from topic")
 	}
 	for name, topic := range psm.topics {
-		topic.Close()
-		psm.log.WithField("topic", name).Debug("Closed topic")
+		if err := topic.Close(); err != nil {
+			psm.log.WithError(err).WithField("topic", name).Debug("Failed to close topic")
+		} else {
+			psm.log.WithField("topic", name).Debug("Closed topic")
+		}
 	}
 	psm.topicsMu.Unlock()
 
@@ -183,8 +186,11 @@ func (psm *PubSubManager) Unsubscribe(topicName string) error {
 	}
 
 	if topic, exists := psm.topics[topicName]; exists {
-		topic.Close()
-		delete(psm.topics, topicName)
+		if err := topic.Close(); err != nil {
+			psm.log.WithError(err).WithField("topic", topicName).Debug("Failed to close topic")
+		} else {
+			delete(psm.topics, topicName)
+		}
 	}
 
 	psm.log.WithField("topic", topicName).Info("Unsubscribed from topic")
@@ -259,25 +265,42 @@ func (psm *PubSubManager) readLoop(topicName string, sub *pubsub.Subscription) {
 
 		// Bỏ qua tin nhắn do chính mình gửi
 		if msg.ReceivedFrom == psm.host.ID() {
+			// Log at debug level so you can enable it during troubleshooting
+			psm.log.WithFields(logrus.Fields{
+				"topic":         topicName,
+				"received_from": msg.ReceivedFrom.String(),
+				"self":          psm.host.ID().String(),
+			}).Debug("Skipping message received from self")
 			continue
 		}
 
 		// Giải mã message
 		var p2pMsg types.P2PMessage
 		if err := json.Unmarshal(msg.Data, &p2pMsg); err != nil {
-			psm.log.WithError(err).Warn("Failed to unmarshal message")
+			psm.log.WithError(err).WithFields(logrus.Fields{
+				"topic":    topicName,
+				"data_len": len(msg.Data),
+			}).Warn("Failed to unmarshal message")
 			continue
 		}
 
 		// Kiểm tra xem tin nhắn có gửi tới mình không
 		if p2pMsg.To != "" && p2pMsg.To != psm.nodeID {
+			psm.log.WithFields(logrus.Fields{
+				"topic":   topicName,
+				"to":      p2pMsg.To,
+				"node_id": psm.nodeID,
+			}).Debug("Message not intended for this node, skipping")
 			continue
 		}
 
 		psm.log.WithFields(logrus.Fields{
-			"topic": topicName,
-			"from":  p2pMsg.From,
-			"type":  p2pMsg.Type,
+			"topic":    topicName,
+			"from":     p2pMsg.From,
+			"type":     p2pMsg.Type,
+			"session":  p2pMsg.SessionID,
+			"round":    p2pMsg.Round,
+			"data_len": len(p2pMsg.Data),
 		}).Debug("Received message")
 
 		// Gọi handler
@@ -286,10 +309,11 @@ func (psm *PubSubManager) readLoop(topicName string, sub *pubsub.Subscription) {
 		// Gửi vào kênh
 		select {
 		case psm.incomingChan <- &p2pMsg:
+			psm.log.WithField("topic", topicName).Debug("Enqueued incoming message")
 		case <-psm.ctx.Done():
 			return
 		default:
-			psm.log.Warn("Incoming message channel full, dropping message")
+			psm.log.WithField("topic", topicName).Warn("Incoming message channel full, dropping message")
 		}
 	}
 }

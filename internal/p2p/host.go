@@ -149,7 +149,9 @@ func NewP2PHost(ctx context.Context, cfg *config.P2PConfig, nodeID string, keyFi
 	pubsubMgr, err := NewPubSubManager(ctx, h, nodeID, DefaultPubSubConfig())
 	if err != nil {
 		// nếu tạo PubSub thất bại thì đóng host và huỷ context
-		h.Close()
+		if cerr := h.Close(); cerr != nil {
+			log.WithError(cerr).Warn("Failed to close host after pubsub init failure")
+		}
 		cancel()
 		return nil, fmt.Errorf("failed to create pubsub manager: %w", err)
 	}
@@ -261,7 +263,11 @@ func (p *P2PHost) Stop() error {
 	}
 
 	close(p.msgChan)
-	return p.host.Close()
+	if err := p.host.Close(); err != nil {
+		p.log.WithError(err).Warn("Failed to close libp2p host")
+		return err
+	}
+	return nil
 }
 
 // ConnectToPeer — kết nối tới peer
@@ -292,7 +298,11 @@ func (p *P2PHost) SendMessage(peerID peer.ID, protocolID string, msg *types.P2PM
 	if err != nil {
 		return fmt.Errorf("failed to create stream: %w", err)
 	}
-	defer stream.Close()
+	defer func() {
+		if cerr := stream.Close(); cerr != nil {
+			p.log.WithError(cerr).WithField("peer", peerID.String()).Warn("failed to close stream")
+		}
+	}()
 
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -418,47 +428,61 @@ func (p *P2PHost) GetNodeManager() *NodeManager {
 // handleTSSStream — xử lý stream TSS
 // -> handleTSSStream: xử lý stream TSS
 func (p *P2PHost) handleTSSStream(stream network.Stream) {
-	defer stream.Close()
 	p.handleStream(stream, "tss")
 }
 
 // handleKeygenStream — xử lý stream keygen
 // -> handleKeygenStream: xử lý stream keygen
 func (p *P2PHost) handleKeygenStream(stream network.Stream) {
-	defer stream.Close()
 	p.handleStream(stream, "keygen")
 }
 
 // handleSignStream — xử lý stream sign
 // -> handleSignStream: xử lý stream sign
 func (p *P2PHost) handleSignStream(stream network.Stream) {
-	defer stream.Close()
 	p.handleStream(stream, "sign")
 }
 
 // handleStream — xử lý chung cho các stream
 // -> handleStream: xử lý chung cho các stream
 func (p *P2PHost) handleStream(stream network.Stream, protocolType string) {
+	defer func() {
+		if err := stream.Close(); err != nil {
+			p.log.WithError(err).WithField("protocol", protocolType).Warn("failed to close stream")
+		}
+	}()
+
 	// Đọc độ dài message
 	length, err := readUint32(stream)
 	if err != nil {
-		p.log.WithError(err).Error("Failed to read message length")
+		p.log.WithError(err).WithField("protocol", protocolType).Error("Failed to read message length")
 		return
 	}
 
 	// Đọc dữ liệu message
 	data := make([]byte, length)
 	if _, err := io.ReadFull(stream, data); err != nil {
-		p.log.WithError(err).Error("Failed to read message data")
+		p.log.WithError(err).WithField("protocol", protocolType).Error("Failed to read message data")
 		return
 	}
 
 	// Giải mã message
 	var msg types.P2PMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
-		p.log.WithError(err).Error("Failed to unmarshal message")
+		p.log.WithError(err).WithField("protocol", protocolType).Error("Failed to unmarshal message")
 		return
 	}
+
+	// Log thông tin message ở mức Info
+	p.log.WithFields(logrus.Fields{
+		"protocol": protocolType,
+		"type":     msg.Type,
+		"from":     msg.From,
+		"to":       msg.To,
+		"session":  msg.SessionID,
+		"round":    msg.Round,
+		"data_len": len(msg.Data),
+	}).Info("handleStream: received message")
 
 	// Gửi vào kênh message
 	select {
@@ -471,10 +495,22 @@ func (p *P2PHost) handleStream(stream network.Stream, protocolType string) {
 // -> handleMessages: xử lý message từ kênh
 func (p *P2PHost) handleMessages() {
 	for msg := range p.msgChan {
+		// Log trước khi dispatch
+		p.log.WithFields(logrus.Fields{
+			"type":     msg.Type,
+			"from":     msg.From,
+			"to":       msg.To,
+			"session":  msg.SessionID,
+			"round":    msg.Round,
+			"data_len": len(msg.Data),
+		}).Info("handleMessages: dispatching message")
+
 		if handler, ok := p.msgHandlers[msg.Type]; ok {
 			if err := handler(msg); err != nil {
 				p.log.WithError(err).WithField("type", msg.Type).Error("Failed to handle message")
 			}
+		} else {
+			p.log.WithField("type", msg.Type).Info("No handler registered for message type")
 		}
 	}
 }
@@ -494,8 +530,18 @@ func (p *P2PHost) handlePubSubMessages() {
 			if msg == nil {
 				continue
 			}
+			// Log ở mức Info để dễ thấy tại runtime
+			p.log.WithFields(logrus.Fields{
+				"from":     msg.From,
+				"type":     msg.Type,
+				"session":  msg.SessionID,
+				"round":    msg.Round,
+				"data_len": len(msg.Data),
+			}).Info("handlePubSubMessages: received message from PubSub manager")
+
 			select {
 			case p.msgChan <- msg:
+				p.log.WithField("type", msg.Type).Info("Forwarded pubsub message to host message channel")
 			case <-p.ctx.Done():
 				return
 			}
