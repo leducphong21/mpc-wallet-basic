@@ -99,6 +99,8 @@ func main() {
 
 	//Khơi động máy chủ API
 	apiServer := api.NewServer(&cfg.API)
+	// Inject the running P2P host so API handlers can use it
+	apiServer.SetP2PHost(p2pHost)
 	if err := apiServer.Start(); err != nil {
 		log.WithError(err).Fatal("Failed to start API server")
 	}

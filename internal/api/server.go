@@ -18,6 +18,7 @@ type Server struct {
 	server *http.Server
 	cfg    *config.APIConfig
 	log    *logrus.Entry
+	p2p    *p2pHostAdapter // optional P2P host adapter (set via SetP2PHost)
 }
 
 // NewServer - tạo máy chủ API
@@ -60,6 +61,9 @@ func (s *Server) setupRoutes() {
 		// Kiểm tra trạng thái (health check)
 		api.GET("/health", s.healthCheck)
 	}
+
+	// Register P2P routes (will be no-op if handlers not compiled in)
+	RegisterP2PRoutes(api, s)
 }
 
 // Start - khởi động máy chủ
@@ -85,6 +89,17 @@ func (s *Server) Stop() error {
 	defer cancel()
 
 	return s.server.Shutdown(ctx)
+}
+
+// SetP2PHost - inject P2P host into server so handlers can use it
+func (s *Server) SetP2PHost(h interface{}) {
+	// store a minimal adapter to avoid direct dependency cycle in types; actual type asserted in handlers file
+	if h == nil {
+		s.p2p = nil
+		return
+	}
+	// we keep it as interface{} here and will wrap/assert in handlers file to concrete type
+	s.p2p = &p2pHostAdapter{raw: h}
 }
 
 // Hàm phản hồi
@@ -137,4 +152,9 @@ func (s *Server) healthCheck(c *gin.Context) {
 		"status": "ok",
 		"time":   time.Now().Unix(),
 	})
+}
+
+// minimal adapter stored in Server to carry the raw P2P host
+type p2pHostAdapter struct {
+	raw interface{}
 }
