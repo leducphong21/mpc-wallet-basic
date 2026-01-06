@@ -172,6 +172,17 @@ func (s *Server) handleSendMessage(c *gin.Context) {
 		Timestamp: time.Now().UnixNano(),
 	}
 
+	// Log only when message has content
+	if msg.Type != "" || msg.SessionID != "" || len(msg.Data) > 0 {
+		s.log.WithFields(map[string]interface{}{
+			"to_peer":    req.ToPeerID,
+			"protocol":   req.Protocol,
+			"type":       msg.Type,
+			"session_id": msg.SessionID,
+			"round":      msg.Round,
+		}).Info("sending p2p message")
+	}
+
 	if err := h.SendMessage(pid, req.Protocol, msg); err != nil {
 		errorResponse(c, http.StatusInternalServerError, fmt.Sprintf("send failed: %v", err))
 		return
@@ -200,6 +211,16 @@ func (s *Server) handlePublish(c *gin.Context) {
 	if h == nil {
 		errorResponse(c, http.StatusServiceUnavailable, "p2p host not set")
 		return
+	}
+
+	// Log only when message has content
+	if req.Message.Type != "" || req.Message.SessionID != "" || len(req.Message.Data) > 0 {
+		s.log.WithFields(map[string]interface{}{
+			"topic":      req.Topic,
+			"type":       req.Message.Type,
+			"session_id": req.Message.SessionID,
+			"round":      req.Message.Round,
+		}).Info("publishing p2p message to topic")
 	}
 
 	if err := h.PublishToTopic(req.Topic, &req.Message); err != nil {

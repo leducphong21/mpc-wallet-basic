@@ -8,17 +8,22 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/leducphong21/mpc-core/internal/config"
+	"github.com/leducphong21/mpc-core/internal/storage"
 	"github.com/leducphong21/mpc-core/pkg/types"
 	"github.com/sirupsen/logrus"
 )
 
+// optional hook to register wallet routes (set by wallet handlers file)
+var registerWalletRoutesFn func(api *gin.RouterGroup, s *Server)
+
 // Server - máy chủ API HTTP
 type Server struct {
-	engine *gin.Engine
-	server *http.Server
-	cfg    *config.APIConfig
-	log    *logrus.Entry
-	p2p    *p2pHostAdapter // optional P2P host adapter (set via SetP2PHost)
+	engine     *gin.Engine
+	server     *http.Server
+	cfg        *config.APIConfig
+	log        *logrus.Entry
+	p2p        *p2pHostAdapter // optional P2P host adapter (set via SetP2PHost)
+	walletRepo *storage.WalletRepository
 }
 
 // NewServer - tạo máy chủ API
@@ -64,6 +69,8 @@ func (s *Server) setupRoutes() {
 
 	// Register P2P routes (will be no-op if handlers not compiled in)
 	RegisterP2PRoutes(api, s)
+	// Register wallet routes the same way as p2p
+	RegisterWalletRoutes(api, s)
 }
 
 // Start - khởi động máy chủ
@@ -100,6 +107,15 @@ func (s *Server) SetP2PHost(h interface{}) {
 	}
 	// we keep it as interface{} here and will wrap/assert in handlers file to concrete type
 	s.p2p = &p2pHostAdapter{raw: h}
+}
+
+// SetWalletRepo - inject WalletRepository into server so handlers can use it
+func (s *Server) SetWalletRepo(r *storage.WalletRepository) {
+	if r == nil {
+		s.walletRepo = nil
+		return
+	}
+	s.walletRepo = r
 }
 
 // Hàm phản hồi

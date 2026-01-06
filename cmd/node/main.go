@@ -12,6 +12,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/leducphong21/mpc-core/internal/config"
+	"github.com/leducphong21/mpc-core/internal/storage"
 )
 
 var (
@@ -77,6 +78,17 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	// Khởi tạo lưu trữ
+	storageDir := cfg.Storage.DataDir
+	st, err := storage.NewStorage(storageDir)
+	if err != nil {
+		log.WithError(err).Fatal("Failed to initialize storage")
+	}
+	defer st.Close()
+
+	// Tạo repository wallet
+	walletRepo := storage.NewWalletRepository(st)
+
 	// Khởi tạo mạng P2P
 	keyFile := filepath.Join(cfg.Storage.DataDir, cfg.Node.KeyFile)
 	p2pHost, err := p2p.NewP2PHost(ctx, &cfg.P2P, cfg.Node.ID, keyFile)
@@ -101,6 +113,8 @@ func main() {
 	apiServer := api.NewServer(&cfg.API)
 	// Inject the running P2P host so API handlers can use it
 	apiServer.SetP2PHost(p2pHost)
+	// Inject wallet repository so wallet endpoints work
+	apiServer.SetWalletRepo(walletRepo)
 	if err := apiServer.Start(); err != nil {
 		log.WithError(err).Fatal("Failed to start API server")
 	}
