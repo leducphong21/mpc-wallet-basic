@@ -16,14 +16,41 @@ import (
 // optional hook to register wallet routes (set by wallet handlers file)
 var registerWalletRoutesFn func(api *gin.RouterGroup, s *Server)
 
+// optional hook to register keygen routes (set by keygen handlers file)
+var registerKeygenRoutesFn func(api *gin.RouterGroup, s *Server)
+
+// optional hook to register fake keygen routes (set by fake keygen handlers file)
+var registerFakeKeygenRoutesFn func(api *gin.RouterGroup, s *Server)
+
+// optional hook to register fake signing routes (set by fake signing handlers file)
+var registerFakeSigningRoutesFn func(api *gin.RouterGroup, s *Server)
+
+// optional hook to register party routes (set by party handlers file)
+var registerPartyRoutesFn func(api *gin.RouterGroup, s *Server)
+
+// optional hook to register fake resharing routes (set by fake resharing handlers file)
+var registerFakeResharingRoutesFn func(api *gin.RouterGroup, s *Server)
+
+// optional hook to register coordinator routes (set by coordinator handlers file)
+var registerCoordinatorRoutesFn func(api *gin.RouterGroup, s *Server)
+
+// optional hook to register fake coordinator routes (set by fake coordinator handlers file)
+var registerFakeCoordinatorRoutesFn func(api *gin.RouterGroup, s *Server)
+
+// optional hook to register fake wallet-manager routes
+var registerFakeWalletManagerRoutesFn func(api *gin.RouterGroup, s *Server)
+
 // Server - máy chủ API HTTP
 type Server struct {
-	engine     *gin.Engine
-	server     *http.Server
-	cfg        *config.APIConfig
-	log        *logrus.Entry
-	p2p        *p2pHostAdapter // optional P2P host adapter (set via SetP2PHost)
-	walletRepo *storage.WalletRepository
+	engine      *gin.Engine
+	server      *http.Server
+	cfg         *config.APIConfig
+	log         *logrus.Entry
+	p2p         *p2pHostAdapter // optional P2P host adapter (set via SetP2PHost)
+	walletRepo  *storage.WalletRepository
+	keygenMgr   interface{} // stored as interface{} to avoid direct tss dependency in server package
+	coordinator interface{} // stored as interface{} to avoid direct tss dependency in server package
+	walletMgr   interface{} // injected wallet manager (stored as interface{} to avoid circular import)
 }
 
 // NewServer - tạo máy chủ API
@@ -70,7 +97,43 @@ func (s *Server) setupRoutes() {
 	// Register P2P routes (will be no-op if handlers not compiled in)
 	RegisterP2PRoutes(api, s)
 	// Register wallet routes the same way as p2p
-	RegisterWalletRoutes(api, s)
+	if registerWalletRoutesFn != nil {
+		registerWalletRoutesFn(api, s)
+	} else {
+		RegisterWalletRoutes(api, s)
+	}
+	// Register keygen routes if present via hook
+	if registerKeygenRoutesFn != nil {
+		registerKeygenRoutesFn(api, s)
+	}
+	// Register fake keygen routes if present via hook
+	if registerFakeKeygenRoutesFn != nil {
+		registerFakeKeygenRoutesFn(api, s)
+	}
+	// Register fake signing routes if present via hook
+	if registerFakeSigningRoutesFn != nil {
+		registerFakeSigningRoutesFn(api, s)
+	}
+	// Register party routes if present via hook
+	if registerPartyRoutesFn != nil {
+		registerPartyRoutesFn(api, s)
+	}
+	// Register fake resharing routes if present via hook
+	if registerFakeResharingRoutesFn != nil {
+		registerFakeResharingRoutesFn(api, s)
+	}
+	// Register coordinator routes if present via hook
+	if registerCoordinatorRoutesFn != nil {
+		registerCoordinatorRoutesFn(api, s)
+	}
+	// Register fake coordinator routes if present via hook
+	if registerFakeCoordinatorRoutesFn != nil {
+		registerFakeCoordinatorRoutesFn(api, s)
+	}
+	// Register fake wallet-manager routes if present via hook
+	if registerFakeWalletManagerRoutesFn != nil {
+		registerFakeWalletManagerRoutesFn(api, s)
+	}
 }
 
 // Start - khởi động máy chủ
@@ -109,13 +172,40 @@ func (s *Server) SetP2PHost(h interface{}) {
 	s.p2p = &p2pHostAdapter{raw: h}
 }
 
-// SetWalletRepo - inject WalletRepository into server so handlers can use it
+// SetWalletRepo - inject WalletRepository into server so wallet endpoints work
 func (s *Server) SetWalletRepo(r *storage.WalletRepository) {
 	if r == nil {
 		s.walletRepo = nil
 		return
 	}
 	s.walletRepo = r
+}
+
+// SetKeygenManager - inject KeygenManager into server so keygen endpoints can use it
+func (s *Server) SetKeygenManager(m interface{}) {
+	if m == nil {
+		s.keygenMgr = nil
+		return
+	}
+	s.keygenMgr = m
+}
+
+// SetCoordinator - inject Coordinator into server so coordinator endpoints can use it
+func (s *Server) SetCoordinator(m interface{}) {
+	if m == nil {
+		s.coordinator = nil
+		return
+	}
+	s.coordinator = m
+}
+
+// SetWalletManager - inject Wallet Manager into server so wallet manager endpoints can use it
+func (s *Server) SetWalletManager(m interface{}) {
+	if m == nil {
+		s.walletMgr = nil
+		return
+	}
+	s.walletMgr = m
 }
 
 // Hàm phản hồi
