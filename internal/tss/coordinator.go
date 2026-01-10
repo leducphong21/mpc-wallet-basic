@@ -62,7 +62,7 @@ type ReadyMessage struct {
 	ReadyList []string `json:"ready_list"`
 }
 
-// StartMessage — thông điệp khởi động (do người phát起 broadcast khi tất cả node sẵn sàng)
+// StartMessage — thông điệp khởi động
 type StartMessage struct {
 	SessionID string `json:"session_id"`
 }
@@ -150,7 +150,7 @@ func (c *Coordinator) Stop() error {
 	return nil
 }
 
-// InitiateKeygen — phát起 quá trình tạo khoá
+// InitiateKeygen — phát quá trình tạo khoá
 func (c *Coordinator) InitiateKeygen(ctx context.Context, req *types.KeygenRequest) (string, error) {
 	sessionID := uuid.New().String()
 
