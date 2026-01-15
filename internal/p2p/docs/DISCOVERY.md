@@ -1,169 +1,161 @@
-# Tài liệu: internal/p2p/discovery.go
+# Document: internal/p2p/discovery.go
 
-Tài liệu này mô tả chi tiết hoạt động, API, cấu hình và cách sử dụng của file `internal/p2p/discovery.go` (dịch vụ discovery) trong dự án.
+This document describes the implementation, API, configuration, and usage of `internal/p2p/discovery.go` (the discovery service) in the project.
 
-Ngôn ngữ: Tiếng Việt
+Language: English (translation of the original Vietnamese document).
 
-## Tổng quan
+## Overview
 
-`discovery.go` triển khai một dịch vụ phát hiện (discovery) các peer trong mạng P2P bằng hai phương pháp chính:
-- DHT (Kademlia DHT) thông qua `go-libp2p-kad-dht` và `RoutingDiscovery`.
-- mDNS (phát hiện trong mạng cục bộ) thông qua `go-libp2p` mDNS service.
+`discovery.go` implements a peer discovery service for the P2P network using two main mechanisms:
+- DHT (Kademlia) via `go-libp2p-kad-dht` and `RoutingDiscovery`.
+- mDNS (local network discovery) via libp2p's mDNS service.
 
-Mục tiêu: phát hiện peer, cố gắng kết nối tới peer mới, và thông báo các peer mới tìm thấy qua một kênh (channel).
+Purpose: discover peers, attempt to connect to newly discovered peers, and notify other components about new peers via a channel.
 
-## Hằng số (constants)
+## Constants
 
-- `DiscoveryNamespace` (string): namespace mặc định dùng để quảng bá và tìm peer trong DHT — `"mpc-wallet"`.
-- `MDNSServiceTag` (string): tag dịch vụ cho mDNS — `"_mpc-wallet._tcp"`.
-- `DiscoveryInterval` (time.Duration): khoảng thời gian giữa các lần tìm kiếm peers trên DHT — mặc định 30s.
+- `DiscoveryNamespace` (string): default namespace used to advertise and find peers in the DHT — `"mpc-wallet"`.
+- `MDNSServiceTag` (string): mDNS service tag — `"_mpc-wallet._tcp"`.
+- `DiscoveryInterval` (time.Duration): interval between periodic DHT peer queries — default 30s.
 
-Bạn có thể thay đổi các giá trị này nếu muốn sử dụng namespace khác hoặc thay đổi tần suất khám phá.
+You can change these values if you want to use a different namespace or adjust discovery frequency.
 
-## Struct chính
+## Main structs
 
 - `Discovery`
-  - Trường dữ liệu chính:
-    - `host host.Host` — host libp2p hiện tại.
-    - `ctx context.Context` và `cancel context.CancelFunc` — quản lý vòng đời service.
-    - `dht *dht.IpfsDHT` — instance Kademlia DHT (nếu bật).
-    - `routingDisc *drouting.RoutingDiscovery` — routing discovery dùng DHT.
-    - `mdnsService mdns.Service` — dịch vụ mDNS (nếu bật).
-    - `foundPeers map[peer.ID]peer.AddrInfo` — bản đồ peer đã phát hiện.
-    - `peersMu sync.RWMutex` — mutex bảo vệ `foundPeers`.
-    - `peerChan chan peer.AddrInfo` — kênh buffered (kích thước 100) để thông báo peer mới.
-    - `enableDHT, enableMDNS bool` — cờ bật/tắt từng cơ chế discovery.
+  - Key fields:
+    - `host host.Host` — the libp2p host.
+    - `ctx context.Context` and `cancel context.CancelFunc` — lifecycle context for the service.
+    - `dht *dht.IpfsDHT` — the Kademlia DHT instance (when enabled).
+    - `routingDisc *drouting.RoutingDiscovery` — routing discovery from the DHT.
+    - `mdnsService mdns.Service` — the mDNS service (when enabled).
+    - `foundPeers map[peer.ID]peer.AddrInfo` — map of peers that have been discovered.
+    - `peersMu sync.RWMutex` — mutex protecting `foundPeers`.
+    - `peerChan chan peer.AddrInfo` — buffered channel (size 100) for notifying newly discovered peers.
+    - `enableDHT, enableMDNS bool` — flags enabling each discovery mechanism.
     - `log *logrus.Entry` — logger.
 
 - `DiscoveryConfig`
-  - `EnableDHT bool` — có khởi tạo DHT không.
-  - `EnableMDNS bool` — có khởi tạo mDNS không.
-  - `BootstrapPeers []peer.AddrInfo` — danh sách bootstrap peers để kết nối khi khởi tạo DHT.
-  - `Namespace string` — (không được dùng trực tiếp trong code hiện tại, nhưng có trong config struct để mở rộng).
+  - `EnableDHT bool` — whether to initialize the DHT.
+  - `EnableMDNS bool` — whether to initialize mDNS.
+  - `BootstrapPeers []peer.AddrInfo` — list of bootstrap peers to connect to when initializing the DHT.
+  - `Namespace string` — optional namespace (the current code uses the `DiscoveryNamespace` constant; the config field exists for future extension).
 
-## Hàm khởi tạo và vòng đời
+## Constructor and lifecycle
 
 - `NewDiscovery(ctx context.Context, h host.Host, cfg *DiscoveryConfig) (*Discovery, error)`
-  - Tạo đối tượng `Discovery`, khởi tạo các trường, và nếu `EnableDHT` thì gọi `initDHT`, nếu `EnableMDNS` thì gọi `initMDNS`.
-  - Lưu ý: nếu `initDHT` trả lỗi thì hàm sẽ huỷ context (cancel) và trả về lỗi.
+  - Creates the `Discovery` object, initializes fields, and calls `initDHT` if `EnableDHT` is true and `initMDNS` if `EnableMDNS` is true.
+  - Note: if `initDHT` returns an error the constructor cancels the context and returns the error.
 
 - `Start() error`
-  - Nếu DHT được bật và `routingDisc` khác nil thì khởi chạy goroutine `dhtDiscoveryLoop()`.
-  - Không khởi động mDNS ở đây vì `initMDNS` đã gọi khi tạo.
+  - If DHT is enabled and `routingDisc` is not nil, starts the `dhtDiscoveryLoop()` goroutine.
+  - mDNS is initialized during construction (`initMDNS`) so `Start()` does not start mDNS explicitly.
 
 - `Stop() error`
-  - Gọi `cancel()` để huỷ context.
-  - Đóng dịch vụ mDNS (nếu tồn tại) và đóng DHT (nếu tồn tại), log lỗi nếu có.
-  - Đóng `peerChan`.
+  - Calls `cancel()` to cancel the service context.
+  - Stops the mDNS service (if present) and closes the DHT (if present), logging any errors.
+  - Closes `peerChan`.
 
-## Chi tiết triển khai các component
+## Component implementation details
 
 - `initDHT(ctx context.Context, bootstrapPeers []peer.AddrInfo) error`
-  - Tạo Kademlia DHT với `dht.Mode(dht.ModeAutoServer)` và `dht.ProtocolPrefix("/mpc-wallet")`.
-  - Gọi `Bootstrap(ctx)` để khởi tạo DHT.
-  - Kết nối không đồng bộ tới các bootstrap peers (mỗi peer dùng một goroutine, rồi chờ `WaitGroup`).
-  - Tạo `RoutingDiscovery` từ instance DHT.
+  - Creates a Kademlia DHT with options such as `dht.Mode(dht.ModeAutoServer)` and `dht.ProtocolPrefix("/mpc-wallet")`.
+  - Calls `Bootstrap(ctx)` on the DHT instance to start background tasks and populate routing tables.
+  - Attempts asynchronous connections to configured bootstrap peers (each connection runs in its own goroutine and a WaitGroup is used to wait for attempts).
+  - Creates a `RoutingDiscovery` from the DHT instance.
 
 - `initMDNS() error`
-  - Tạo mDNS service bằng `mdns.NewMdnsService(d.host, MDNSServiceTag, d)`.
-  - Gọi `Start()` trên service; nếu lỗi thì trả về và caller (NewDiscovery) sẽ log và tiếp tục (không fatal).
-  - `Discovery` cài đặt `HandlePeerFound` để nhận callback mDNS.
+  - Creates an mDNS service via `mdns.NewMdnsService(d.host, MDNSServiceTag, d)` where `d` implements the mDNS notifee interface.
+  - Calls `service.Start()`; on error the function returns the error and the caller (`NewDiscovery`) will log it and continue (this is not considered fatal).
+  - `Discovery` implements `HandlePeerFound` to receive mDNS callbacks.
 
 - `dhtDiscoveryLoop()`
-  - Gọi `dutil.Advertise` để quảng bá bản thân vào namespace DHT (một lần ban đầu).
-  - Tạo ticker với `DiscoveryInterval` để định kỳ gọi `discoverPeers()`.
-  - Trước khi vào vòng lặp ticker, gọi `discoverPeers()` một lần ngay lập tức.
+  - Calls `dutil.Advertise` to advertise the node in the DHT namespace (once at startup).
+  - Creates a ticker with `DiscoveryInterval` and periodically calls `discoverPeers()` on each tick.
+  - Calls `discoverPeers()` immediately before entering the ticker loop.
 
 - `discoverPeers()`
-  - Gọi `routingDisc.FindPeers(d.ctx, DiscoveryNamespace)` để nhận một channel trả về peer.
-  - Duyệt các peer trong channel, bỏ qua self và peer không có địa chỉ, rồi gọi `addPeer()`.
+  - Calls `routingDisc.FindPeers(d.ctx, DiscoveryNamespace)` which returns a channel of `peer.AddrInfo`.
+  - Iterates peers from that channel, skips self (compare `peer.ID` with `host.ID()`), skips peers that have no addresses, and calls `addPeer()` for valid peers.
 
-- `HandlePeerFound(pi peer.AddrInfo)` (implement `mdns.Notifee`)
-  - Bỏ qua self. Gọi `addPeer(pi)` để xử lý peer được phát hiện qua mDNS.
+- `HandlePeerFound(pi peer.AddrInfo)` (mDNS notifee)
+  - Skips self, then calls `addPeer(pi)` to handle the peer found via mDNS.
 
 - `addPeer(pi peer.AddrInfo)`
-  - Bảo vệ `foundPeers` bằng `peersMu` write lock.
-  - Nếu peer chưa tồn tại thì:
-    - Ghi log "New peer discovered".
-    - Bắt goroutine cố gắng `d.host.Connect(d.ctx, pi)` để kết nối tới peer.
-    - Gửi `pi` vào `peerChan` (non-blocking, nếu đầy thì drop).
+  - Protects `foundPeers` using `peersMu` write lock.
+  - If the peer is new (not already in `foundPeers`) it:
+    - Logs "New peer discovered".
+    - Starts a goroutine that tries to `d.host.Connect(d.ctx, pi)` to connect to the peer.
+    - Attempts to send `pi` to `peerChan` using a non-blocking send; if `peerChan` is full the message is dropped.
 
-## API công khai (exported methods)
+## Public API (exported methods)
 
-- `GetDiscoveredPeers() []peer.AddrInfo` — trả về danh sách snapshot của các peer đã phát hiện (copy từ map).
-- `PeerChan() <-chan peer.AddrInfo` — trả về channel để lắng nghe peer mới (read-only).
-- `GetDHT() *dht.IpfsDHT` — trả về instance DHT (có thể nil nếu DHT chưa bật).
-- `FindPeer(peerID peer.ID) (peer.AddrInfo, error)` — nếu DHT bật thì gọi `d.dht.FindPeer`, nếu không thì tìm trong `foundPeers` map.
+- `GetDiscoveredPeers() []peer.AddrInfo` — returns a snapshot list of discovered peers (a copy of the map entries).
+- `PeerChan() <-chan peer.AddrInfo` — returns the read-only channel to listen for newly discovered peers.
+- `GetDHT() *dht.IpfsDHT` — returns the DHT instance (may be nil if DHT is disabled).
+- `FindPeer(peerID peer.ID) (peer.AddrInfo, error)` — if DHT is enabled calls `d.dht.FindPeer`; otherwise searches in the `foundPeers` map.
 
-## Mẫu sử dụng (ví dụ)
+## Usage examples
 
-1) Khởi tạo và khởi động discovery với cả DHT và mDNS:
+1) Initialize and start discovery with both DHT and mDNS:
 
-```go
-cfg := &p2p.DiscoveryConfig{
-    EnableDHT: true,
-    EnableMDNS: true,
-    BootstrapPeers: []peer.AddrInfo{ /* ... */ },
+```
+# Pseudo-code (illustrative only)
+cfg = &p2p.DiscoveryConfig{ EnableDHT: true, EnableMDNS: true, BootstrapPeers: [...] }
+discovery, err = p2p.NewDiscovery(ctx, host, cfg)
+if err != nil { /* handle error */ }
+err = discovery.Start()
+if err != nil { /* handle error */ }
+
+# Listen for new peers (in a background worker)
+for peer := range discovery.PeerChan() {
+    # handle new peer
 }
-discovery, err := p2p.NewDiscovery(ctx, host, cfg)
-if err != nil {
-    // xử lý lỗi
-}
-if err := discovery.Start(); err != nil {
-    // xử lý lỗi
-}
 
-// Lắng nghe peer mới
-go func() {
-    for pi := range discovery.PeerChan() {
-        // xử lý peer mới
-    }
-}()
-
-// Khi tắt
+# On shutdown
 _ = discovery.Stop()
 ```
 
-2) Tìm peer cụ thể:
+2) Find a specific peer:
 
-```go
-pi, err := discovery.FindPeer(somePeerID)
-if err != nil {
-    // xử lý lỗi
-}
-// nếu pi.ID != "" thì có peer
+```
+# Pseudo-code (illustrative only)
+peerInfo, err = discovery.FindPeer(somePeerID)
+if err != nil { /* handle error */ }
+# check peerInfo.ID before use
 ```
 
-## Lưu ý kỹ thuật & edge cases
+## Technical notes & edge cases
 
-- Thread-safety: `foundPeers` được bảo vệ bởi `peersMu` (RWMutex). `peerChan` là buffered channel có kích thước 100; nếu kênh đầy thì thông báo peer mới sẽ bị drop (non-blocking send).
-- Nếu DHT không bật (`EnableDHT=false`) thì discovery vẫn có thể dùng mDNS để tìm peer nội bộ.
-- `DiscoveryConfig.Namespace` hiện nằm trong struct nhưng code hiện tại dùng hằng `DiscoveryNamespace` cố định. Nếu muốn tùy biến namespace, bạn có thể chỉnh lại code để dùng `cfg.Namespace` khi không rỗng.
-- `FindPeer` khi DHT nil sẽ trả `peer.AddrInfo{}` và nil error nếu không tìm thấy; caller nên kiểm tra `pi.ID` trước khi sử dụng.
-- Khi `initDHT` kết nối bootstrap peers, lỗi kết nối với từng peer sẽ chỉ được log (WARN) chứ không fail toàn bộ khởi tạo.
-- `Stop()` đóng `peerChan` — lưu ý: goroutine nào đọc `PeerChan()` cần xử lý việc channel đóng (range sẽ kết thúc).
+- Thread-safety: `foundPeers` is protected by `peersMu` (RWMutex). `peerChan` is a buffered channel of size 100; if the channel is full notifications will be dropped (non-blocking send).
+- If DHT is disabled (`EnableDHT=false`) discovery still works via mDNS for local peers.
+- `DiscoveryConfig.Namespace` currently exists in the config struct but the code uses the `DiscoveryNamespace` constant. To make namespace configurable change the code to use `cfg.Namespace` when non-empty.
+- `FindPeer` returns an empty `peer.AddrInfo{}` and nil error if DHT is nil and the peer was not found — callers should check `pi.ID` before using the returned value.
+- When connecting to bootstrap peers in `initDHT` connection errors to individual peers are logged (WARN) but do not cause the whole initialization to fail.
+- `Stop()` closes `peerChan` — consumers of `PeerChan()` must handle channel closure (e.g. a `range` will end).
 
-## Gợi ý mở rộng / cải thiện
+## Suggested improvements / extensions
 
-- Cho phép cấu hình namespace động bằng `DiscoveryConfig.Namespace` và sử dụng giá trị đó thay vì hằng cứng `DiscoveryNamespace`.
-- Thêm hook callback (listener) thay vì chỉ dùng channel, để dễ mock trong unit test.
-- Thay đổi chính sách gửi vào `peerChan` (ví dụ: block với timeout hoặc tăng kích thước buffer) để tránh drop thông báo quan trọng.
-- Thêm chỉ số (metrics) cho số lượng peer được phát hiện, số kết nối thành công/thất bại, để quan sát hoạt động network.
+- Allow dynamic namespace configuration via `DiscoveryConfig.Namespace` instead of a hard-coded `DiscoveryNamespace`.
+- Add callback hooks (listener interface) instead of relying solely on a channel for easier mocking in unit tests.
+- Change the policy for sending into `peerChan` (e.g., block with a timeout or increase buffer size) to avoid dropping important notifications.
+- Add Prometheus metrics for discovered peer counts, successful/failed connection attempts, and discovery latency.
+- Add retry/backoff logic around `host.Connect` to improve resilience against transient network failures.
 
-## Gỡ lỗi nhanh (troubleshooting)
+## Troubleshooting
 
-- Không thấy peer nào:
-  - Kiểm tra `EnableDHT`/`EnableMDNS` đã bật.
-  - Nếu dùng DHT, kiểm tra bootstrap peers có đúng và reachable không.
-  - Kiểm tra firewall / network để đảm bảo mDNS hoạt động trong LAN.
-  - Bật log level DEBUG để xem chi tiết vòng tìm kiếm và các lỗi kết nối.
+- No peers discovered:
+  - Verify `EnableDHT` / `EnableMDNS` are enabled.
+  - If using DHT, verify the bootstrap peers are correct and reachable.
+  - Check firewall/network settings to ensure mDNS is allowed within the LAN.
+  - Enable DEBUG logging to see discovery attempts and connection errors.
 
-- Kết nối tới peer thất bại:
-  - Kiểm tra `pi.Addrs` có chứa địa chỉ hợp lệ không.
-  - Đảm bảo peer đó đang lắng nghe trên địa chỉ tương ứng.
+- Connection to a discovered peer fails:
+  - Verify `pi.Addrs` contains valid multiaddrs with IP and port.
+  - Ensure the remote peer is listening on the advertised address/port.
 
-## Tóm tắt
+## Summary
 
-`discovery.go` cung cấp một implementation đơn giản nhưng đầy đủ cho việc phát hiện peer trong mạng P2P bằng DHT và mDNS, kèm theo cơ chế kết nối tự động và kênh thông báo peer mới. File thích hợp để dùng làm thành phần discovery trong một node libp2p. Tài liệu này mô tả các API, hành vi, lưu ý và gợi ý cải tiến.
+`discovery.go` provides a simple but complete implementation for discovering peers in a P2P network using DHT and mDNS, including automatic connection attempts and a channel-based notification mechanism. The file is suitable as the discovery component of a libp2p-based node. This document describes the public APIs, behavior, caveats, and suggested improvements.
 
-----
+---

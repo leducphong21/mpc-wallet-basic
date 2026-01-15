@@ -1,135 +1,137 @@
-# Tài liệu: wallet/manager.go
+# Document: wallet/manager.go
 
-Tài liệu này giải thích nội dung và hành vi của `internal/wallet/manager.go` (Wallet Manager). Định dạng và mức chi tiết giữ gần giống `internal/tss/docs/KEYGEN.md`: tổng quan, các struct/chức năng chính, mô tả chi tiết từng hàm (inputs/outputs/side-effects), luồng chính cho Create/Sign/Reshare, các edge case và gợi ý cải tiến.
+This document explains the contents and behavior of `internal/wallet/manager.go` (Wallet Manager). The format and level of detail follow the style of `internal/tss/docs/KEYGEN.md`: an overview, main structs/functions, detailed function descriptions (inputs/outputs/side-effects), main flows for Create/Sign/Reshare, edge cases, and improvement suggestions.
 
-Ngôn ngữ: tiếng Việt.
+Language: English.
 
-## Mục lục
-- Tổng quan
-- Các struct/khái niệm chính
-- Luồng chính (CreateWallet, SignMessage/SignTransaction, Reshare)
-- Mô tả các hàm quan trọng (contract: inputs/outputs/side-effects/errors)
-- Các lưu ý kỹ thuật và edge cases
-- Gợi ý cải tiến
-- Cheatsheet nhanh
+## Table of Contents
+- Overview
+- Key structs/concepts
+- Main flows (CreateWallet, SignMessage/SignTransaction, Reshare)
+- Detailed descriptions of important functions (contract: inputs/outputs/side-effects/errors)
+- Technical notes and edge cases
+- Improvement suggestions
+- Quick cheatsheet
 
-## Tổng quan
-`wallet/manager.go` cung cấp lớp `Manager` — một façade để thao tác với ví trong hệ thống MPC:
-- Tạo ví mới (tạo DKG/keygen session và lưu WalletInfo)
-- Lấy/liệt kê/xóa ví
-- Khởi ký message hoặc transaction phân tán (signing)
-- Tái chia sẻ khóa (resharing) / làm mới shares
-- Các helper để truy vấn keyshare
+## Overview
 
-`Manager` kết hợp các thành phần khác của hệ thống: repositories (`walletRepo`, `keyShareRepo`, `sessionRepo`), các TSS managers (`keygenMgr`, `signingMgr`, `resharingMgr`), và `coordinator` (nếu hoạt động theo chế độ điều phối). Logger tích hợp `logrus`.
+`wallet/manager.go` provides the `Manager` — a facade for wallet-related operations in the MPC system:
+- Create a new wallet (start DKG/keygen session and save WalletInfo)
+- Retrieve/list/delete wallets
+- Perform distributed signing for messages and transactions
+- Reshare or refresh key shares
+- Helpers to query key-share information
 
-Manager không tự thực hiện TSS — nó gọi các manager tương ứng, chờ session hoàn thành (synchronous wait) và persist kết quả vào storage.
+The `Manager` composes other system components: repositories (`walletRepo`, `keyShareRepo`, `sessionRepo`), TSS managers (`keygenMgr`, `signingMgr`, `resharingMgr`), and an optional `coordinator` (used when running in coordinator mode). Logging uses `logrus`.
 
-## Các struct/khái niệm chính
-- Manager — struct chính (constructor: `NewManager(...)`).
-  - Các field cần chú ý: `walletRepo`, `keyShareRepo`, `sessionRepo`, `keygenMgr`, `signingMgr`, `resharingMgr`, `coordinator`, `localNodeID`, `log`.
-- mpcTypes (pkg/types) — chứa các request/response types: `KeygenRequest`, `SignRequest`, `TransactionRequest`, `ResharingRequest`, `WalletInfo`, `SignResult`, `ResharingResult`,... (dùng bởi Manager).
+The Manager does not itself implement TSS protocols — it delegates to the respective TSS managers, waits synchronously for sessions to complete, and persists results to storage.
 
-## Luồng chính
-Tóm tắt ba luồng quan trọng:
+## Key structs / concepts
+- Manager — the primary struct (constructor: `NewManager(...)`).
+  - Important fields: `walletRepo`, `keyShareRepo`, `sessionRepo`, `keygenMgr`, `signingMgr`, `resharingMgr`, `coordinator`, `localNodeID`, `log`.
+- mpcTypes (pkg/types) — types used by Manager: `KeygenRequest`, `SignRequest`, `TransactionRequest`, `ResharingRequest`, `WalletInfo`, `SignResult`, `ResharingResult`, etc.
+
+## Main flows
+A summary of three important flows:
 
 1) CreateWallet (DKG/keygen)
-- Tạo ID ví và tạo `KeygenRequest`.
-- Nếu có `coordinator`: gọi `coordinator.InitiateKeygen(ctx, req)` để broadcast init; sau đó lấy session từ `keygenMgr.GetSession(sessionID)`.
-- Nếu không có `coordinator`: gọi `keygenMgr.StartKeygen(ctx, req)` (single-node / test mode).
-- Chờ `session.WaitForCompletion(timeout)`, lấy `LocalPartySaveData`.
-- Recover public key/address (`tss.RecoverPublicKey`) và tạo `types.WalletInfo`.
-- Lưu WalletInfo bằng `walletRepo.SaveWallet`.
+- Generate a wallet ID and build a `KeygenRequest`.
+- If `coordinator` is present: call `coordinator.InitiateKeygen(ctx, req)` to broadcast the initiation; then obtain the session from `keygenMgr.GetSession(sessionID)`.
+- If `coordinator` is nil: call `keygenMgr.StartKeygen(ctx, req)` (single-node/test mode).
+- Wait for the session to complete synchronously (blocking). The code typically uses a 5-minute timeout.
+- Obtain `LocalPartySaveData` from the completed session.
+- Recover the public key/address (e.g., via `tss.RecoverPublicKey`) and create a `types.WalletInfo`.
+- Persist `WalletInfo` using `walletRepo.SaveWallet`.
+
+Note: Saving the local key share is performed by the keygen session's success handler on the node — the Manager persists wallet metadata only.
 
 2) SignMessage / SignTransaction
-- Tính hash message (Keccak256) hoặc tx hash (EIP-155 signer.Hash(tx)).
-- Tạo `SignRequest` (message hex, partyIDs, RequestID).
-- Nếu có `coordinator`: `coordinator.InitiateSign(ctx, req)` và lấy session từ `signingMgr.GetSession(sessionID)`; else call `signingMgr.StartSigning` for single-node.
-- Chờ `session.WaitForCompletion(timeout)`.
-- Với SignTransaction: parse signature components R,S,V (hex -> big.Int), adjust V for EIP-155 then build signed tx, RLP encode -> rawTxHex.
+- Compute the hash of the message (Keccak256) or the transaction hash (EIP-155 signing hash).
+- Build a `SignRequest` (message hash hex, participating party IDs, request ID).
+- If `coordinator` exists: call `coordinator.InitiateSign(ctx, req)` and then get the session from `signingMgr.GetSession(sessionID)`; otherwise call `signingMgr.StartSigning` for single-node signing.
+- Wait for the session to complete (blocking, timeout commonly 5 minutes).
+- For transactions: parse the signature components R, S, V (hex to big.Int), adjust V according to EIP-155, assemble the 65-byte signature (R||S||V) with proper 32-byte padding for R and S, then call `tx.WithSignature(signer, signature)` to produce a signed transaction. RLP-encode the signed tx to produce `rawTxHex`.
 
 3) ReshareWallet / RefreshKeyShares
-- Validates oldThreshold matches wallet.
-- Build internal `tss.ResharingRequest` and call `resharingMgr.StartResharing(ctx, internalReq)`.
-- Chờ session completion; on success persist new wallet metadata where appropriate.
+- Validate the old threshold matches the wallet metadata when applicable.
+- Build an internal `tss.ResharingRequest` and call `resharingMgr.StartResharing(ctx, internalReq)`.
+- Wait for the session to complete; on success persist updated wallet metadata if applicable.
 
-## Mô tả các hàm quan trọng
-Phần này liệt kê mỗi hàm công khai của `Manager` (các exports) cùng hợp đồng (contract): inputs, outputs, side-effects, lỗi phổ biến.
+## Detailed descriptions of important functions
+This section lists the public functions (Manager methods) and their contracts.
 
 - `NewManager(walletRepo, keyShareRepo, sessionRepo, keygenMgr, signingMgr, resharingMgr, coordinator, localNodeID) *Manager`
-  - Mục đích: Khởi tạo `Manager`.
-  - Inputs: các repo và manager cần thiết, `coordinator` có thể nil (single-node mode).
-  - Outputs: *Manager
-  - Side-effects: không có; nhưng passing nil cho repo/manager sẽ gây lỗi runtime khi sử dụng.
+  - Purpose: Construct a `Manager` instance.
+  - Inputs: required repositories and managers; `coordinator` may be nil for single-node mode.
+  - Outputs: `*Manager` instance.
+  - Side-effects: none. Passing nil for required dependencies will cause runtime errors when methods are used.
 
 - `(m *Manager) CreateWallet(ctx context.Context, name string, threshold, totalParts int, partyIDs []string) (*mpcTypes.WalletInfo, error)`
-  - Mục đích: Khởi tạo DKG/keygen và lưu thông tin ví khi hoàn tất.
-  - Inputs: context, wallet name, threshold, totalParts, các party node IDs.
-  - Outputs: `*WalletInfo` (lưu trong repository) hoặc error.
+  - Purpose: Start DKG/keygen and save wallet metadata when complete.
+  - Inputs: context, wallet name, threshold, totalParts, list of party node IDs.
+  - Outputs: `*WalletInfo` persisted in repository, or an error.
   - Side-effects:
-    - Gọi `coordinator.InitiateKeygen` (nếu coordinator != nil) hoặc `keygenMgr.StartKeygen` (single-node).
-    - Tạo session và chờ `WaitForCompletion` (blocking, timeout 5 phút trong code).
-    - Lấy public key (RecoverPublicKey) và `walletRepo.SaveWallet`.
-    - Lưu key share được thực hiện bởi `KeygenSession.handleSuccess` (tại node) — Manager chỉ lưu WalletInfo.
-  - Lỗi thường gặp: không tìm thấy session sau initiation, keygen timeout, recover public key fail, save wallet fail.
+    - Calls `coordinator.InitiateKeygen` (if coordinator != nil) or `keygenMgr.StartKeygen` (single-node).
+    - Blocks on `session.WaitForCompletion` (timeout typically 5 minutes).
+    - Recovers the public key and persists `WalletInfo` via `walletRepo.SaveWallet`.
+  - Common errors: session not found after initiation, keygen timeout, public key recovery failed, save failure.
 
 - `(m *Manager) GetWallet(walletID string) (*mpcTypes.WalletInfo, error)`
-  - Mục đích: Lấy WalletInfo từ repository.
-  - Inputs: walletID
-  - Outputs: WalletInfo hoặc error.
+  - Purpose: Retrieve wallet metadata from storage.
+  - Inputs: walletID.
+  - Outputs: `WalletInfo` or error.
   - Side-effects: none.
 
 - `(m *Manager) GetWalletByAddress(address string) (*mpcTypes.WalletInfo, error)`
-  - Tương tự `GetWallet` nhưng truy vấn theo address.
+  - Similar to `GetWallet` but queries by address.
 
 - `(m *Manager) ListWallets() ([]*mpcTypes.WalletInfo, error)`
-  - Trả danh sách ví.
+  - Returns a list of wallets.
 
 - `(m *Manager) DeleteWallet(walletID string) error`
-  - Mục đích: Xóa wallet metadata và xóa phân mảnh khóa local.
+  - Purpose: Delete wallet metadata and the local key share.
   - Side-effects:
-    - Lấy wallet từ repo.
-    - Gọi `keyShareRepo.DeleteKeyShare(walletID, m.localNodeID)` (log warning nếu lỗi).
-    - Gọi `walletRepo.DeleteWallet(walletID)`.
-  - Lỗi: lỗi lấy wallet, lỗi xóa wallet.
+    - Retrieve the wallet from repository.
+    - Call `keyShareRepo.DeleteKeyShare(walletID, m.localNodeID)` (logs a warning if deletion of local share fails).
+    - Call `walletRepo.DeleteWallet(walletID)`.
+  - Common errors: failure to find wallet, failure to delete wallet metadata.
 
 - `(m *Manager) SignMessage(ctx context.Context, walletID string, message []byte, signerIDs []string) (*mpcTypes.SignResult, error)`
-  - Mục đích: Thực hiện signing phân tán trên `message`.
-  - Inputs: context, walletID, message bytes (raw), signerIDs (subset of parties).
-  - Outputs: `SignResult` (signature) hoặc error.
+  - Purpose: Perform distributed signing over arbitrary bytes.
+  - Inputs: context, walletID, raw message bytes, list of signer IDs (subset of party nodes).
+  - Outputs: `SignResult` (signature R/S/V hex) or error.
   - Side-effects:
-    - Lấy wallet, validate signerIDs length >= wallet.Threshold.
-    - Compute messageHash = Keccak256(message).
-    - Build `SignRequest` and initiate sign via coordinator or start directly.
-    - Wait for session completion (timeout 5 phút), then return result.
-  - Lỗi: wallet not found, not enough signers, inability to initiate signing (coordinator error), signing timeout.
+    - Retrieve wallet and validate that `len(signerIDs) >= wallet.Threshold`.
+    - Compute `messageHash = Keccak256(message)`.
+    - Build `SignRequest` and initiate signing via `coordinator` or `signingMgr`.
+    - Block until session completes (timeout ~5 minutes), then return the result.
+  - Errors: wallet not found, insufficient signers, failure to initiate signing, signing timeout.
 
 - `(m *Manager) SignTransaction(ctx context.Context, req *mpcTypes.TransactionRequest) (*mpcTypes.SignResult, string, error)`
-  - Mục đích: Ký một giao dịch Ethereum, trả `SignResult` và rawTxHex (RLP-encoded signed tx).
-  - Inputs: TransactionRequest (WalletID, To, Value, GasLimit, GasPrice, Data, Nonce, ChainID, PartyIDs).
-  - Outputs: (SignResult, rawTxHex, error)
+  - Purpose: Sign an Ethereum transaction and return the `SignResult` plus the raw signed transaction hex.
+  - Inputs: `TransactionRequest` (contains WalletID, To, Value, GasLimit, GasPrice, Data, Nonce, ChainID, PartyIDs).
+  - Outputs: `(SignResult, rawTxHex, error)`.
   - Side-effects:
-    - Lấy wallet
-    - Build `types.Transaction` and compute txHash via EIP-155 signer
-    - Create and initiate signing session for txHash
-    - Wait for signature result
-    - Convert signature components R,S,V from hex to big.Int and adjust V for EIP-155
-    - Build signedTx via `tx.WithSignature(signer, signatureBytes)` and RLP-encode
-  - Lỗi phổ biến & caveats:
-    - Invalid numeric inputs (value/gasPrice)
+    - Retrieve wallet information.
+    - Construct an unsigned transaction and compute its hash using the EIP-155 signer.
+    - Create and initiate a signing session for the transaction hash.
+    - Wait for signature result and convert R, S, V from hex to big.Int.
+    - Adjust V for EIP-155 and assemble a 65-byte signature with proper 32-byte left-padding for R and S before calling `tx.WithSignature(signer, signatureBytes)`.
+    - RLP-encode the signed transaction to produce `rawTxHex`.
+  - Common problems & caveats:
+    - Invalid numeric inputs (value/gasPrice/nonce)
     - Invalid data hex
-    - Missing key share
-    - Incorrect V handling / signature format might break `WithSignature`
-    - R/S conversion failures
+    - Missing local key share
+    - Incorrect V handling or malformed signature bytes causing `WithSignature` to fail
 
 - `(m *Manager) ReshareWallet(ctx context.Context, req *mpcTypes.ResharingRequest) (*mpcTypes.ResharingResult, error)`
-  - Mục đích: Khởi chạy resharing trên cùng/different party set.
-  - Inputs: ResharingRequest with old/new thresholds and party lists
-  - Outputs: ResharingResult (new parties, threshold) or error.
-  - Side-effects: validate wallet old threshold, call `resharingMgr.StartResharing`, wait completion (timeout 10 minutes).
+  - Purpose: Start a resharing operation (change distribution of shares or parties).
+  - Inputs: `ResharingRequest` with old/new thresholds and party lists.
+  - Outputs: `ResharingResult` (new parties/threshold) or error.
+  - Side-effects: validate the wallet's old threshold, call `resharingMgr.StartResharing`, and block for completion (timeout typically 10 minutes).
 
 - `(m *Manager) RefreshKeyShares(ctx context.Context, walletID string) (*mpcTypes.ResharingResult, error)`
-  - Wrapper: dùng cái resharing flow với same parties and threshold.
+  - A convenience wrapper that performs resharing with the same party set and threshold to refresh shares.
 
 - `(m *Manager) HasKeyShare(walletID string) (bool, error)`
   - Proxy to `keyShareRepo.HasKeyShare(walletID, localNodeID)`.
@@ -137,32 +139,36 @@ Phần này liệt kê mỗi hàm công khai của `Manager` (các exports) cùn
 - `(m *Manager) GetKeyShareInfo(walletID string) (*mpcTypes.KeyShare, error)`
   - Proxy to `keyShareRepo.GetKeyShareMeta(walletID, localNodeID)`.
 
-## Các lưu ý kỹ thuật và edge cases
-- Synchronous wait: Manager chờ `session.WaitForCompletion` (blocking) với timeout cố định (5 phút cho keygen/sign, 10 phút cho resharing). Điều này có thể khiến handler API block lâu; cân nhắc chuyển thành async (fire-and-forget) với callback/notification.
-- Coordinator optional: nếu `coordinator != nil` Manager sẽ gọi `coordinator.Initiate*` và sau đó lấy session từ manager. Nếu coordinator không phải lúc nào cũng phản hồi ngay, Manager sẽ báo lỗi "session not found after initiation". Kiểm tra cơ chế đảm bảo session đã prepare trên initiator (coordinator.Start may call Prepare locally) trước khi lấy.
-- SignTransaction: hiện code tính `v = v + chainID*2+35` và sau đó gọi `tx.WithSignature(signer, append(append(r.Bytes(), s.Bytes()...), byte(result.V)))`. Hai điểm cần lưu ý:
-  - `tx.WithSignature` expects the RLP-encoded signature bytes in the correct format (r, s, v) where v is already adjusted for EIP-155; ensure `v` is the final byte value.
-  - Concatenating r.Bytes() and s.Bytes() without padding to 32 bytes can lead to incorrect length; padding to 32 bytes each is necessary for consistent signing format.
-  - The code mixes `result.V` (original V from TSS) and adjusted v — double-check which value is appended.
-  - Suggestion: build 65-byte signature explicitly with left-padding R/S to 32 bytes and final V as a single byte (adjusted for EIP-155) before calling `WithSignature`.
-- Error handling: Manager logs and wraps errors but in several places returns generic fmt.Errorf messages; improve with typed errors for easier programmatic handling.
-- Storage invariants: Manager assumes `walletRepo` and `keyShareRepo` operations succeed; failures in storing wallet or saving keyshare may leave system inconsistent (e.g., keyshare saved but wallet not persisted). Consider transactional approach or compensating actions.
-- Security: Messages/requests that create sessions are not authenticated at Manager level — upstream should ensure only authorized callers can invoke Create/Reshare/Sign.
+## Technical notes and edge cases
 
-## Gợi ý cải tiến
-- Asynchronous API: thay vì blocking `WaitForCompletion`, return immediately with sessionID and provide event/notification (webhook, pubsub, polling endpoint) when done.
-- Improve SignTransaction signature handling: pad R/S to 32 bytes, compute final V correctly for EIP-155, and test with known vectors.
-- Add retries/backoff when coordinator broadcast fails.
-- Add metrics/tracing (histograms for time-to-complete, counters for timeouts/errors).
-- Add unit/integration tests to simulate coordinator mode and single-node mode (use fake managers that simulate TSS completion quickly).
-- Consider idempotency for CreateWallet/InitiateKeygen (use caller-provided session or wallet ID to avoid duplicates).
+- Synchronous waiting: The Manager waits on `session.WaitForCompletion` (blocking) with fixed timeouts (e.g., 5 minutes for keygen/signing, 10 minutes for resharing). This can make API handlers block for a long time; consider making the API asynchronous (return a session ID and use notifications or polling for completion).
 
-## Cheatsheet nhanh
-- Create wallet: `CreateWallet(name, threshold, totalParts, partyIDs)` -> blocks up to 5m -> returns WalletInfo
-- Sign raw bytes: `SignMessage(walletID, message, signerIDs)` -> blocks up to 5m -> returns SignResult (R,S,V hex)
-- Sign transaction: `SignTransaction(txRequest)` -> builds tx, signs, returns SignResult + rawTxHex
-- Reshare: `ReshareWallet(resharingRequest)` -> blocks up to 10m -> returns ResharingResult
-- Storage access: walletRepo (wallet metadata), keyShareRepo (local key share presence/metadata), sessionRepo (session states)
+- Optional coordinator: When `coordinator != nil`, the Manager calls `coordinator.Initiate*` and then retrieves the session from the manager. If the coordinator does not prepare the session immediately, the Manager may see "session not found after initiation". Ensure the coordinator prepares/creates the session locally before returning, or add retries/backoff on session retrieval.
+
+- SignTransaction signature handling: current code has two important points to watch:
+  - `tx.WithSignature` expects a fixed-length signature where R and S are each 32 bytes. When constructing the signature make sure to left-pad R and S to 32 bytes.
+  - V must be the final EIP-155 adjusted value. Build the 65-byte signature as: 32-byte R | 32-byte S | 1-byte V (adjusted), then call `WithSignature`.
+
+- Error handling: The Manager sometimes returns generic formatted errors. Introduce typed errors or error-wrapping for better programmatic handling.
+
+- Storage consistency: The Manager assumes `walletRepo` and `keyShareRepo` operations succeed. If persisting the wallet fails after a keyshare was stored, the system may become inconsistent (keyshare exists without wallet metadata). Consider transactional semantics or compensating cleanup when possible.
+
+- Security: Manager methods that start sessions do not authenticate callers on their own; ensure upstream callers are authorized.
+
+## Improvement suggestions
+- Asynchronous API: Instead of blocking on `WaitForCompletion`, return immediately with a session ID and provide a notification mechanism (webhook, pubsub, or polling endpoint) for completion.
+- Improve SignTransaction signature assembly: pad R and S to 32 bytes, compute V correctly for EIP-155, and add unit tests with known vectors.
+- Add retries and exponential backoff when coordinator broadcast or session retrieval fails.
+- Add metrics and tracing (histograms for completion time, counters for timeouts and errors).
+- Add unit/integration tests for both coordinator and single-node modes (use fake managers to rapidly simulate TSS completion).
+- Consider idempotency for CreateWallet/InitiateKeygen (accept a client-provided wallet or session ID to avoid duplicate starts).
+
+## Quick cheatsheet
+- Create wallet: `CreateWallet(name, threshold, totalParts, partyIDs)` -> blocks up to ~5m -> returns `WalletInfo`
+- Sign raw bytes: `SignMessage(walletID, message, signerIDs)` -> blocks up to ~5m -> returns `SignResult` (R,S,V hex)
+- Sign transaction: `SignTransaction(txRequest)` -> builds transaction, performs signing, returns `SignResult` and `rawTxHex`
+- Reshare: `ReshareWallet(resharingRequest)` -> blocks up to ~10m -> returns `ResharingResult`
+- Storage access: `walletRepo` (wallet metadata), `keyShareRepo` (local key share presence / metadata), `sessionRepo` (session states)
 
 ---
 

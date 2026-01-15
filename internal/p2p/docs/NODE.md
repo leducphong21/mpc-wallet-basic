@@ -1,174 +1,169 @@
-# Tài liệu: internal/p2p/node.go
+# Document: internal/p2p/node.go
 
-Tài liệu này mô tả chi tiết file `internal/p2p/node.go` — chức năng, cấu trúc dữ liệu, API công khai, hành vi runtime, lưu ý concurrency và gợi ý cải thiện. Viết bằng tiếng Việt.
+This document describes `internal/p2p/node.go` in detail: purpose, data structures, public API, runtime behavior, concurrency notes, and suggested improvements. This is an English translation of the original Vietnamese document.
 
-## Mục tiêu của `node.go`
+## Purpose of `node.go`
 
-`node.go` quản lý thông tin về các node trong mạng P2P của ứng dụng. Nó chịu trách nhiệm:
-- Lưu trữ và cập nhật thông tin node (local và remote).
-- Theo dõi trạng thái kết nối của peer và ánh xạ peer ID ↔ node ID.
-- Cung cấp API tra cứu node, danh sách node online/offline.
-- Phát sinh và nhận các sự kiện node (connected / disconnected / updated).
-- Quản lý heartbeat / timeout để phát hiện node offline.
+`node.go` manages information about nodes in the application's P2P network. Its responsibilities include:
+- Storing and updating node information (local and remote).
+- Tracking peer connection status and mapping peer ID ↔ node ID.
+- Providing lookup APIs and lists of online/offline nodes.
+- Emitting and receiving node events (connected / disconnected / updated).
+- Managing heartbeat/timeouts to detect offline nodes.
 
-File này phù hợp sử dụng như một thành phần trung tâm (NodeManager) để các phần khác của hệ thống tham chiếu trạng thái node.
+This file implements a central `NodeManager` component other parts of the system can use to query node state.
 
-## Các kiểu dữ liệu chính
+## Main data types
 
 - NodeManager
-  - host host.Host: tham chiếu tới libp2p Host đang chạy.
-  - ctx, cancel: context quản lý vòng đời.
-  - localNode *NodeInfo: thông tin node cục bộ.
-  - nodes map[string]*NodeInfo: lưu NodeInfo theo nodeID.
-  - peerToNode map[peer.ID]string: ánh xạ peer.ID -> nodeID.
-  - eventChan chan *NodeEvent: kênh buffer để phát sự kiện node.
-  - heartbeatTimeout time.Duration: thời gian chờ để coi node là offline khi không có heartbeat.
-  - log *logrus.Entry: logger.
+  - `host host.Host` — reference to the running libp2p Host.
+  - `ctx, cancel` — lifecycle context and cancel function.
+  - `localNode *NodeInfo` — local node information.
+  - `nodes map[string]*NodeInfo` — NodeID -> NodeInfo map.
+  - `peerToNode map[peer.ID]string` — peer.ID -> nodeID mapping.
+  - `eventChan chan *NodeEvent` — buffered channel for node events.
+  - `heartbeatTimeout time.Duration` — timeout to mark nodes offline.
+  - `log *logrus.Entry` — logger.
 
 - NodeInfo
-  - NodeID string: id tầng ứng dụng (không phải peer id).
-  - PeerID peer.ID: libp2p peer id.
-  - Addrs []multiaddr.Multiaddr: địa chỉ peer mà node sử dụng.
-  - Status string: trạng thái (online/offline/connecting).
-  - Version string, Capabilities []string: metadata.
-  - LastSeen time.Time: thời điểm cuối cùng node được xác nhận còn sống.
-  - Latency time.Duration, ConnectedAt time.Time: thông tin kết nối.
+  - `NodeID string` — application-level node identifier (not peer.ID).
+  - `PeerID peer.ID` — libp2p peer id.
+  - `Addrs []multiaddr.Multiaddr` — addresses known for the peer.
+  - `Status string` — online / offline / connecting.
+  - `Version string`, `Capabilities []string` — node metadata.
+  - `LastSeen time.Time` — last time node was confirmed alive.
+  - `Latency time.Duration`, `ConnectedAt time.Time` — connection metadata.
 
 - NodeEvent
-  - Type string: "connected" | "disconnected" | "updated".
-  - NodeID string, PeerID peer.ID, Time time.Time: dữ liệu sự kiện.
+  - `Type string` — "connected" | "disconnected" | "updated".
+  - `NodeID string`, `PeerID peer.ID`, `Time time.Time` — event payload.
 
 - NodeAnnouncement
-  - Được dùng để truyền thông tin node (NodeID, Version, Capabilities, Timestamp) qua network.
+  - A struct used to convey node info over the network (NodeID, Version, Capabilities, Timestamp).
 
-## Hàm khởi tạo và lifecycle
+## Constructor and lifecycle
 
-- NewNodeManager(ctx, h, nodeID) *NodeManager
-  - Tạo context con với cancel.
-  - Khởi tạo map `nodes`, `peerToNode`, kênh `eventChan` (buffer 100), đặt `heartbeatTimeout` mặc định 2 phút.
-  - Điền `localNode` từ host (peer ID, addrs) và trạng thái online.
-  - Đăng ký callback mạng: `h.Network().Notify(&network.NotifyBundle{ConnectedF, DisconnectedF})` để lắng nghe sự kiện peer connect/disconnect.
+- `NewNodeManager(ctx, h, nodeID) *NodeManager`
+  - Creates a child context with cancel.
+  - Initializes `nodes`, `peerToNode`, `eventChan` (buffer 100), sets default `heartbeatTimeout` to 2 minutes.
+  - Fills `localNode` using host information (peer ID, addrs) and sets status to online.
+  - Registers network callbacks: `h.Network().Notify(&network.NotifyBundle{ConnectedF, DisconnectedF})` to listen for peer connect/disconnect events.
 
-- Start() error
-  - Khởi goroutine `nodeStatusLoop()` để định kỳ kiểm tra heartbeat và đánh dấu node offline nếu quá timeout.
+- `Start() error`
+  - Starts a goroutine `nodeStatusLoop()` that periodically checks heartbeats and marks nodes offline when they exceed `heartbeatTimeout`.
 
-- Stop() error
-  - Cancel context, đóng `eventChan` và ghi log.
+- `Stop() error`
+  - Cancels the context, closes `eventChan`, and logs shutdown.
 
-## API công khai (chức năng sử dụng bởi các phần khác)
+## Public API (used by other components)
 
-- GetLocalNode() *NodeInfo
-  - Trả về thông tin node cục bộ.
+- `GetLocalNode() *NodeInfo` — returns local node information.
 
-- GetNode(nodeID string) (*NodeInfo, bool)
-  - Tra cứu node theo nodeID.
+- `GetNode(nodeID string) (*NodeInfo, bool)` — look up a node by NodeID.
 
-- GetNodeByPeerID(peerID peer.ID) (*NodeInfo, bool)
-  - Tra cứu node theo peer.ID.
+- `GetNodeByPeerID(peerID peer.ID) (*NodeInfo, bool)` — look up a node by peer.ID.
 
-- GetAllNodes() []*NodeInfo, GetOnlineNodes() []*NodeInfo, GetOnlineNodeIDs() []string
-  - Các hàm tiện ích trả danh sách node theo nhiều tiêu chí.
+- `GetAllNodes() []*NodeInfo`, `GetOnlineNodes() []*NodeInfo`, `GetOnlineNodeIDs() []string` — convenience helpers returning lists of nodes by various criteria.
 
-- RegisterNode(nodeID string, peerID peer.ID)
-  - Đăng ký hoặc cập nhật mapping nodeID ↔ peerID. Cập nhật LastSeen, Status.
-  - Ghi log sự kiện "Node registered".
+- `RegisterNode(nodeID string, peerID peer.ID)`
+  - Registers or updates the peer.ID ↔ nodeID mapping. Updates `LastSeen` and `Status`.
+  - Logs a "Node registered" event and emits a non-blocking `NodeEvent`.
 
-- UpdateNodeFromAnnouncement(peerID peer.ID, ann *NodeAnnouncement)
-  - Khi nhận announcement từ peer, cập nhật/khởi tạo NodeInfo tương ứng, load addrs từ peerstore.
+- `UpdateNodeFromAnnouncement(peerID peer.ID, ann *NodeAnnouncement)`
+  - Updates or creates `NodeInfo` from a received announcement; loads addresses from the peerstore and updates metadata.
 
-- UpdateHeartbeat(nodeID string)
-  - Cập nhật LastSeen và thay đổi trạng thái thành online nếu trước đó offline.
+- `UpdateHeartbeat(nodeID string)`
+  - Updates `LastSeen` (and changes Status to online if previously offline).
 
-- EventChan() <-chan *NodeEvent
-  - Trả về kênh chỉ đọc để các thành phần khác lắng nghe event node.
+- `EventChan() <-chan *NodeEvent` — returns a read-only channel other components can listen on for node events.
 
-- CreateAnnouncement() *NodeAnnouncement, AnnouncementToBytes(), AnnouncementFromBytes()
-  - Tạo và (de)serialize thông tin announcement dùng để gửi cho peers.
+- `CreateAnnouncement() *NodeAnnouncement`, `AnnouncementToBytes()`, `AnnouncementFromBytes()` — create and (de)serialize announcements to send to peers.
 
-- IsNodeOnline(nodeID string) bool, GetNodeCount() (total, online int)
-  - Truy vấn trạng thái và đếm số node.
+- `IsNodeOnline(nodeID string) bool`, `GetNodeCount() (total, online int)` — state queries.
 
-## Hành vi nội bộ
+## Internal behavior
 
-- Khi peer kết nối (onPeerConnected):
-  - Lấy peerID từ conn.RemotePeer(), ghi log, gửi NodeEvent {Type: "connected"} vào `eventChan` (non-blocking).
+- `onPeerConnected(conn network.Conn)`:
+  - Called on libp2p connect events. Retrieves `peerID := conn.RemotePeer()`, logs the connection, and sends a non-blocking `NodeEvent{Type: "connected"}` to `eventChan`.
 
-- Khi peer ngắt kết nối (onPeerDisconnected):
-  - Nếu peer mapping tới một nodeID, đặt node.Status = offline.
-  - Gửi NodeEvent {Type: "disconnected"} vào `eventChan` (non-blocking).
+- `onPeerDisconnected(conn network.Conn)`:
+  - Called on libp2p disconnect events. If the peer maps to a nodeID, set `node.Status = "offline"` and emit `NodeEvent{Type: "disconnected"}` (non-blocking).
 
-- nodeStatusLoop():
-  - Ticker mặc định 30s, mỗi tick gọi `checkNodeStatus()`.
-  - `checkNodeStatus()` duyệt `nodes` và nếu node.Status == online và now - LastSeen > heartbeatTimeout thì đổi trạng thái sang offline và log cảnh báo.
+- `nodeStatusLoop()`:
+  - Runs a ticker (default 30s) and calls `checkNodeStatus()` each tick.
+  - `checkNodeStatus()` iterates over `nodes`; if `node.Status == "online"` and `now - LastSeen > heartbeatTimeout`, marks as offline and logs a warning.
 
-- eventChan được gửi theo cơ chế non-blocking (select với default) để tránh block nếu không có listener; tuy nhiên điều này có thể drop sự kiện khi kênh đầy.
+- `eventChan` is written to with a non-blocking send (select with default) to avoid blocking when there are no listeners; this may drop events if the channel is full.
 
-## Concurrency và thread-safety
+## Concurrency and thread-safety
 
-- Sử dụng `nodeMu sync.RWMutex` để bảo vệ `nodes` và `peerToNode`:
-  - Các hàm đọc (GetNode, GetAllNodes, IsNodeOnline, GetNodeCount) sử dụng RLock.
-  - Các hàm ghi (RegisterNode, UpdateNodeFromAnnouncement, UpdateHeartbeat, onPeerDisconnected, checkNodeStatus) sử dụng Lock.
+- A `nodeMu sync.RWMutex` protects `nodes` and `peerToNode`:
+  - Read operations (GetNode, GetAllNodes, IsNodeOnline, GetNodeCount) use `RLock`.
+  - Write operations (RegisterNode, UpdateNodeFromAnnouncement, UpdateHeartbeat, onPeerDisconnected, checkNodeStatus) use `Lock`.
 
-- `eventChan` có buffer (100) giúp giảm khả năng lost events; tuy nhiên vẫn dùng non-blocking send nên khi đầy event sẽ bị drop im lặng.
+- `eventChan` is buffered (100) to reduce the chance of lost events, but sends are non-blocking so events may still be dropped.
 
-- `localNode` được khởi tạo một lần; nếu cần cập nhật nhiều field đồng thời, có thể cần bảo vệ bằng mutex nếu thay đổi trong runtime.
+- `localNode` is initialized once; if multiple fields must be updated at runtime, protect them with a mutex.
 
-## Kịch bản sử dụng (ví dụ)
+## Usage examples
 
-1) Khởi tạo NodeManager:
+1) Initialize NodeManager:
 
-```go
+```
+# Pseudo-code (illustrative)
 nm := p2p.NewNodeManager(ctx, host, "node-1")
 nm.Start()
 
-// Lắng nghe event node
+# Listen for node events
 go func() {
-    for ev := range nm.EventChan() {
-        fmt.Printf("Node event: %v %s\n", ev.Type, ev.PeerID.String())
-    }
+  for ev := range nm.EventChan() {
+    fmt.Printf("Node event: %s %s\n", ev.Type, ev.PeerID.String())
+  }
 }()
 ```
 
-2) Khi nhận được announcement từ một peer (ví dụ trong handler message):
+2) Handle an announcement message from a peer:
 
-```go
+```
+# Pseudo-code (illustrative)
 ann, _ := p2p.AnnouncementFromBytes(data)
 nm.UpdateNodeFromAnnouncement(remotePeerID, ann)
 ```
 
-3) Cập nhật heartbeat khi nhận ping/application-level keepalive:
+3) Update heartbeat on receiving a ping or application-level keepalive:
 
-```go
+```
+# Pseudo-code (illustrative)
 nm.UpdateHeartbeat(remoteNodeID)
 ```
 
-## Edge cases & lưu ý vận hành
+## Edge cases & operational notes
 
-- Mapping peer.ID ↔ nodeID phụ thuộc peer gửi đúng NodeAnnouncement; nếu peer không gửi hoặc gửi sai, ánh xạ có thể thiếu.
-- `eventChan` gửi non-blocking có thể drop sự kiện; nếu hệ thống cần xử lý mọi event, nên chuyển sang blocking send hoặc tăng buffer và/hoặc có cơ chế backpressure.
-- Nếu nhiều node được đăng ký nhưng không bao giờ đóng, map `nodes` có thể lớn — cân nhắc cơ chế TTL/garbage-collect cho node không còn active lâu.
-- Trường `Addrs` được cập nhật trong `UpdateNodeFromAnnouncement` bằng `peerstore.Addrs(peerID)` — đảm bảo peerstore của host có thông tin địa chỉ; nếu không, `Addrs` có thể rỗng.
-- Thời gian heartbeatTimeout mặc định 2 phút có thể phù hợp cho mạng không ổn định; có thể cấu hình từ file config nếu cần.
+- The peer.ID ↔ nodeID mapping depends on peers sending correct NodeAnnouncements. If peers don't send announcements or send malformed data, the mapping may be incomplete.
+- Because `eventChan` sends are non-blocking, events can be dropped; if the system requires processing every event, switch to blocking sends or increase buffer size and add backpressure.
+- If many nodes are registered and never removed, `nodes` may grow unbounded. Consider adding a TTL/garbage-collect mechanism for nodes inactive for a long period.
+- `Addrs` is populated from the host's peerstore (`peerstore.Addrs(peerID)`); if the peerstore has no addresses, `Addrs` may be empty.
+- The default `heartbeatTimeout` of 2 minutes is appropriate for unstable networks but should be configurable via config.
 
-## Gợi ý cải tiến
+## Suggested improvements
 
-- Expose `heartbeatTimeout` trong `NewNodeManager` hoặc cấu hình để dễ điều chỉnh runtime.
-- Thay đổi cơ chế gửi `eventChan` thành blocking với context/timeout để đảm bảo không mất event quan trọng.
-- Thêm chức năng garbage-collect node không được cập nhật trong khoảng thời gian dài (ví dụ 24 giờ) để tránh map tăng vô hạn.
-- Cung cấp API để đồng bộ hóa `localNode` (cập nhật version/capabilities khi node thay đổi) và phát announcement tự động khi thông tin thay đổi.
-- Thêm metric (Prometheus) cho số node online/offline, số event drop, etc.
+- Expose `heartbeatTimeout` in `NewNodeManager` or configuration so it can be tuned at runtime.
+- Change the `eventChan` send policy to blocking with a context/timeout so important events are not silently dropped.
+- Add garbage-collection for nodes not updated within a long threshold (e.g., 24 hours) to prevent unbounded map growth.
+- Provide an API to update `localNode` (version/capabilities) and broadcast announcements automatically when local info changes.
+- Add Prometheus metrics for online/offline node counts, event drop counters, and heartbeat latencies.
 
-## Gỡ lỗi (Troubleshooting)
+## Troubleshooting
 
-- Không nhận event peer connected/disconnected:
-  - Kiểm tra host.Network().Notify registration còn tồn tại (không bị GC).
-  - Kiểm tra logs để xem callback `onPeerConnected`/`onPeerDisconnected` có chạy.
+- No peer connected/disconnected events:
+  - Ensure `host.Network().Notify` registration remains (not GC'd) and callbacks are invoked.
+  - Check logs to see whether `onPeerConnected`/`onPeerDisconnected` run.
 
-- Node không được đánh dấu online mặc dù có kết nối:
-  - Kiểm tra `RegisterNode` và `UpdateNodeFromAnnouncement` có được gọi đúng không.
-  - Kiểm tra `peerstore` để xem có addresses cho peer không.
+- Node not marked online despite an active connection:
+  - Verify `RegisterNode` and `UpdateNodeFromAnnouncement` were called.
+  - Check the peerstore for addresses for the peer.
 
-- Sự kiện bị mất:
-  - Tăng kích thước `eventChan` hoặc đổi cơ chế gửi sang blocking.
+- Events are missing:
+  - Increase `eventChan` buffer or change to blocking sends with timeouts.
 
 ---

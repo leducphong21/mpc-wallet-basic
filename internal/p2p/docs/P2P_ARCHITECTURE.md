@@ -1,195 +1,197 @@
-# Kiến trúc module `p2p` (mpc-core)
+# P2P module architecture (mpc-core)
 
-Tài liệu này mô tả kiến trúc tổng thể của module `internal/p2p` trong dự án `mpc-core`. Mục tiêu: cung cấp cái nhìn kiến trúc cho nhà phát triển, cách các thành phần tương tác, luồng dữ liệu, các giao diện công cộng, cấu hình chính, yêu cầu vận hành và hướng mở rộng.
+This document describes the overall architecture of the `internal/p2p` module in the `mpc-core` project. Purpose: give developers an architectural view of the module, how components interact, data flows, public interfaces, main configuration, operational requirements and extension points.
 
-Ngôn ngữ: Tiếng Việt
+Language: English (translation of original Vietnamese document).
 
 ---
 
-Mục lục
-- Tổng quan và phạm vi
-- Thành phần chính
-- Luồng khởi tạo / lifecycle
-- Luồng dữ liệu và kịch bản tương tác (stream & pubsub)
-- Giao diện công khai quan trọng (APIs)
-- Cấu hình và các tham số vận hành
-- Tương tác với các module khác trong repo
-- Lưu ý bảo mật, privacy và vận hành
+Table of contents
+- Overview and scope
+- Main components
+- Initialization / lifecycle flow
+- Data flows and interaction scenarios (streams & pubsub)
+- Important public interfaces (APIs)
+- Configuration and operational parameters
+- Interactions with other repository modules
+- Security, privacy and operational notes
 - Testing & observability
-- Mở rộng và gợi ý kiến trúc
+- Extension points and architectural suggestions
 
 ---
 
-1) Tổng quan và phạm vi
+1) Overview and scope
 
-Module `internal/p2p` chịu trách nhiệm mọi thứ liên quan tới mạng P2P của node:
-- Khởi tạo libp2p host, quản lý keys và listen addresses.
-- Discovery (DHT + mDNS) để phát hiện peer.
-- PubSub (GossipSub) để publish/subscribe message theo topic.
-- Stream protocol handlers để trao đổi message phân mảnh/định khung (framing) cho các protocol TSS.
-- Quản lý metadata node (NodeManager) và điều phối message (MessageManager / host message dispatch).
+The `internal/p2p` module is responsible for everything related to the node's P2P networking:
+- Creating and configuring the libp2p host, managing identity keys and listen addresses.
+- Discovery (DHT + mDNS) to find peers.
+- PubSub (GossipSub) for publish/subscribe messaging by topic.
+- Stream protocol handlers for framed messages used by TSS protocols.
+- Node metadata management (`NodeManager`) and message coordination (`MessageManager` / host dispatch).
 
-Tập trung chính: đáng tin cậy, có thể mở rộng, dễ gỡ lỗi trong môi trường LAN và mạng rộng.
+Primary focus: reliability, scalability, and debuggability for both LAN and wide-area environments.
 
-2) Thành phần chính (high-level)
+2) Main components (high-level)
 
 - P2P Host (`host.go`)
-  - Tạo libp2p host, cấu hình security (Noise/TLS), NAT/relay/hole-punching, stream handlers và network notify.
-  - Kết nối tới bootstrap peers.
-  - Cung cấp API: SendMessage (stream), BroadcastMessage (pubsub), ConnectToPeer, RegisterHandler...
+  - Creates the libp2p host, configures security (Noise/TLS), NAT/relay/hole-punching, stream handlers and network notifications.
+  - Connects to bootstrap peers.
+  - Exposes APIs: SendMessage (stream), BroadcastMessage (pubsub), ConnectToPeer, RegisterHandler, etc.
 
 - Discovery (`discovery.go`)
-  - DHT (Kademlia) + RoutingDiscovery: advertise / find peers trong namespace.
-  - mDNS: discovery trong LAN.
-  - Kênh xuất peers mới (peerChan) để host xử lý hoặc connect.
+  - DHT (Kademlia) + routing discovery: advertise / find peers within a namespace.
+  - mDNS: local LAN discovery.
+  - Emits discovered peers on a channel (`peerChan`) for the host to consume or connect to.
 
 - PubSub Manager (`pubsub.go`)
-  - Wrapper cho GossipSub, quản lý topics, subscriptions và read-loops.
-  - Publish/Subscribe API; incoming channel để chuyển message đến host/message manager.
-  - Heartbeat topic và session topic dynamic.
+  - Wrapper around GossipSub, manages topics, subscriptions and read loops.
+  - Publish / Subscribe APIs; exposes an incoming channel to forward messages to the host / message manager.
+  - Supports heartbeat topic and dynamic session topics.
 
 - Message Manager (`message.go`)
-  - Quản lý session-local message handlers (session queue, MsgChan).
-  - API để gửi/broadcast message cho parties hoặc tới một party cụ thể.
-  - Route message đến session tương ứng.
+  - Manages session-local message handlers (session queues and `MsgChan`).
+  - Provides APIs to send / broadcast messages to parties or to a single party.
+  - Routes messages to corresponding sessions.
 
 - Node Manager (`node.go`)
-  - Lưu trữ metadata node (NodeInfo), ánh xạ peer.ID ↔ nodeID, heartbeat, phát event khi node connect/disconnect/updated.
+  - Stores node metadata (`NodeInfo`), maps `peer.ID` ↔ `nodeID`, manages heartbeats and emits node events on connect/disconnect/updates.
 
 - Types (`pkg/types/types.go`)
-  - Kiểu dữ liệu message, node announcement, các MsgType và cấu trúc dữ liệu dùng chung giữa các thành phần.
+  - Shared data types: `P2PMessage`, node announcements, `MsgType` constants; used across components.
 
-- CLI/entry (`cmd/node/main.go`)
-  - Ví dụ khởi tạo node, tải cấu hình, khởi host, bắt đầu services.
+- CLI / entry (`cmd/node/main.go`)
+  - Example bootstrap code that loads configuration, creates the host and starts services.
 
-3) Luồng khởi tạo / lifecycle
+3) Initialization / lifecycle flow
 
-- Khởi tạo host (NewP2PHost):
-  - Load hoặc generate key (Ed25519), parse listen addresses, gọi libp2p.New với các option.
-  - Đăng ký stream handlers cho protocol TSS (ví dụ: `/mpc/tss/1.0.0` hoặc `ProtocolKeygen/ProtocolSign`).
-  - Tạo PubSub manager; nếu thất bại, host có thể fail (tùy cài đặt).
-  - Parse bootstrap peers và tạo Discovery service (khởi DHT nếu bật, kết nối tới bootstrap peers).
-  - Tạo NodeManager và MessageManager.
+- Host creation (`NewP2PHost`):
+  - Load or generate the local identity key (Ed25519). Parse listen addresses and call `libp2p.New` with selected options.
+  - Register stream handlers for TSS protocols (e.g. `ProtocolKeygen`, `ProtocolSign`, or `/mpc/tss/1.0.0`).
+  - Create the PubSub manager; depending on configuration, PubSub initialization failure may cause host creation to fail.
+  - Parse bootstrap peers and initialize the Discovery service (start DHT if enabled and connect to bootstrap peers).
+  - Initialize `NodeManager` and `MessageManager`.
 
-- Start():
-  - Connect tới bootstrap peers.
-  - Start nodeManager, pubsub, discovery (nếu có).
-  - Khởi goroutine: handleMessages (dispatch), handlePubSubMessages (forward), handleDiscoveredPeers (logging/optional connect).
+- `Start()`:
+  - Connect to configured bootstrap peers.
+  - Start NodeManager, PubSub, Discovery (if available).
+  - Launch goroutines for `handleMessages` (dispatch), `handlePubSubMessages` (forwarding), `handleDiscoveredPeers` (optional connect or logging).
 
-- Stop():
-  - Cancel context chung, dừng discovery/pubsub/node manager, đóng host và các kênh, đợi goroutine kết thúc nếu cần.
+- `Stop()`:
+  - Cancel the global context, stop discovery/pubsub/node manager, close the libp2p host and internal channels, and wait for goroutines to finish if needed.
 
-4) Luồng dữ liệu và kịch bản tương tác
+4) Data flows and interaction scenarios
 
-Luồng chính có hai con đường vận chuyển message:
+There are two primary message transport paths:
+
 - Stream-based (point-to-point):
-  - Khi node A muốn gửi message dạng stream tới node B (ví dụ trong round TSS), A mở stream tới B cho một protocol ID cụ thể, gửi một frame: [len:uint32][payload:JSON].
-  - B đọc frame, unmarshal thành `types.P2PMessage`, đẩy vào `p.msgChan` để host dispatch theo `msg.Type`.
+  - Used for direct, framed communication (suitable for TSS rounds where message ordering and peer identity matter).
+  - Sender opens a libp2p stream to the target peer for a protocol ID and sends a framed payload: `[len:uint32][payload:JSON]`.
+  - Receiver reads the frame, unmarshals into `types.P2PMessage`, and pushes into `p.msgChan` for dispatch.
 
-- PubSub-based (topic-based, gossip):
-  - Publish: sender marshal `types.P2PMessage` JSON, đặt `From` và `Timestamp`, publish lên topic (ví dụ `mpc/broadcast` hoặc `mpc/session/<id>`).
-  - Receive: gossipsub deliver message tới subscribers; PubSub manager `readLoop` unmarshal và enqueue vào `incomingChan` (của pubsub), host forward vào `p.msgChan`.
+- PubSub-based (topic/gossip):
+  - Sender marshals a `types.P2PMessage` to JSON, sets `From` and `Timestamp`, and publishes to a topic (e.g. `mpc/broadcast` or `mpc/session/<id>`).
+  - Subscribers receive messages via GossipSub; PubSub manager `readLoop` unmarshals and enqueues messages into `incomingChan`, which the host forwards into `p.msgChan`.
 
-Kịch bản thường gặp:
-- Keygen/sign protocol: peer dùng stream cho messages chu kỳ cao-latency hoặc sensitive; hoặc dùng session topic công khai cho group.
-- Discovery: DHT quảng bá namespace, tìm peers, pubsub/stream/host decide kết nối.
+Common scenarios:
+- Keygen / signing protocols may use streams for round-to-round messages (lower-level, point-to-point), or per-session pubsub topics for group messaging.
+- Discovery uses DHT advertise / find and mDNS to obtain peer addresses that the host can connect to.
 
-5) Giao diện công khai quan trọng (APIs)
+5) Important public interfaces (APIs)
 
 - P2PHost
-  - NewP2PHost(ctx, cfg, nodeID, keyFile) (*P2PHost, error)
-  - Start() error, Stop() error
-  - ConnectToPeer(addr string) error
-  - SendMessage(peerID, protocolID, *types.P2PMessage) error
-  - BroadcastMessage(msg *types.P2PMessage) error
-  - PublishToTopic(topic string, msg *types.P2PMessage) error
-  - RegisterHandler(msgType string, handler MessageHandler)
-  - GetConnectedPeers(), GetFullAddrs(), GetPeerByNodeID(nodeID)
+  - `NewP2PHost(ctx, cfg, nodeID, keyFile) (*P2PHost, error)`
+  - `Start() error`, `Stop() error`
+  - `ConnectToPeer(addr string) error`
+  - `SendMessage(peerID, protocolID, *types.P2PMessage) error`
+  - `BroadcastMessage(msg *types.P2PMessage) error`
+  - `PublishToTopic(topic string, msg *types.P2PMessage) error`
+  - `RegisterHandler(msgType string, handler MessageHandler)`
+  - `GetConnectedPeers()`, `GetFullAddrs()`, `GetPeerByNodeID(nodeID)`
 
 - Discovery
-  - PeerChan() <-chan peer.AddrInfo
-  - GetDHT() *dht.IpfsDHT
-  - FindPeer(peer.ID) (peer.AddrInfo, error)
+  - `PeerChan() <-chan peer.AddrInfo`
+  - `GetDHT() *dht.IpfsDHT`
+  - `FindPeer(peer.ID) (peer.AddrInfo, error)`
 
 - PubSubManager
-  - Subscribe(topic string) error, Unsubscribe(topic string) error
-  - Publish(topic string, msg *types.P2PMessage) error
-  - IncomingChan() <-chan *types.P2PMessage
-  - GetTopicPeers(topic string) []peer.ID
+  - `Subscribe(topic string) error`, `Unsubscribe(topic string) error`
+  - `Publish(topic string, msg *types.P2PMessage) error`
+  - `IncomingChan() <-chan *types.P2PMessage`
+  - `GetTopicPeers(topic string) []peer.ID`
 
 - MessageManager
-  - CreateSession(sessionID, type) *SessionMessageHandler
-  - SendToSession(sessionID string, msg *types.P2PMessage) bool
-  - BroadcastToParties(sessionID string, partyIDs []string, data []byte, round int) error
+  - `CreateSession(sessionID, type) *SessionMessageHandler`
+  - `SendToSession(sessionID string, msg *types.P2PMessage) bool`
+  - `BroadcastToParties(sessionID string, partyIDs []string, data []byte, round int) error`
 
 - NodeManager
-  - GetLocalNode(), GetNode(nodeID), UpdateNodeFromAnnouncement(peerID, ann), EventChan()
+  - `GetLocalNode()`, `GetNode(nodeID)`, `UpdateNodeFromAnnouncement(peerID, ann)`, `EventChan()`
 
-6) Cấu hình và tham số vận hành (config)
+6) Configuration and operational parameters
 
-Các tham số quan trọng nằm trong `configs/*.yaml` và `internal/config`:
+Important config values (found in `configs/*.yaml` and `internal/config`):
 - Network:
-  - ListenAddr, Port
-  - KeyFile
-  - BootstrapPeers (list of multiaddrs)
+  - `ListenAddr`, `Port`
+  - `KeyFile`
+  - `BootstrapPeers` (list of multiaddrs)
 - Discovery:
-  - EnableDHT (bool), EnableMDNS (bool)
-  - Namespace (string, hiện có thể hardcoded)
-  - DiscoveryInterval (seconds)
+  - `EnableDHT` (bool), `EnableMDNS` (bool)
+  - `Namespace` (string; may be hard-coded in the codebase)
+  - `DiscoveryInterval` (seconds)
 - PubSub:
-  - HeartbeatInterval, historyLength, gossip params, queue sizes
+  - `HeartbeatInterval`, `historyLength`, gossip parameters, queue sizes
 - Runtime:
-  - msgChan buffer sizes (host, session), heartbeatTimeout (node manager), timeouts for send/receive
+  - `msgChan` buffer sizes (host, session), `heartbeatTimeout` (node manager), send/receive timeouts
 
-Khuyến nghị vận hành:
-- Node public: bật DHT + pubsub; cung cấp bootstrap peers ổn định.
-- Node trong LAN: bật mDNS, pubsub suffices for discovery.
-- Điều chỉnh DiscoveryInterval và PubSub queue sizes cho môi trường production để cân bằng latency vs load.
+Operational recommendations:
+- Public nodes: enable DHT + PubSub and provide stable bootstrap peers.
+- LAN-only nodes: enable mDNS and PubSub; DHT may be disabled to save resources.
+- Tune `DiscoveryInterval` and PubSub queue sizes in production to balance latency and load.
 
-7) Tương tác với các module khác trong repo
+7) Interactions with other repo modules
 
-- pkg/types: định nghĩa message shapes, node announcement, các MsgType — mọi thành phần p2p dùng chung.
-- internal/api/server.go: có thể expose endpoints để lấy trạng thái p2p (peers, addrs, discovery status).
-- cmd/node/main.go: ví dụ khởi tạo node từ config files (configs/node1.yaml ...).
+- `pkg/types`: shared message shapes, announcements and `MsgType` constants used across components.
+- `internal/api/server.go`: may expose HTTP endpoints to retrieve p2p status (peers, addrs, discovery state).
+- `cmd/node/main.go`: example node bootstrap script that reads `configs/node1.yaml` and starts the host and services.
 
-8) Lưu ý bảo mật, privacy và vận hành
+8) Security, privacy and operations notes
 
 - Message authenticity & integrity:
-  - GossipSub hỗ trợ message signature policy; vẫn nên xác thực `From` value ứng dụng-level (nodeID) và kiểm tra tính hợp lệ payload.
+  - GossipSub supports signing policies; in addition, application-level checks (validate `From` and message structure) are recommended.
 - Key storage:
-  - Private key (Ed25519) hiện lưu file trên disk; môi trường production nên cân nhắc keystore hoặc KMS.
-- Exposure via DHT:
-  - Quảng bá namespace trên DHT làm node có thể bị phát hiện; chọn namespace phù hợp cho dịch vụ công khai.
-- mDNS leaking:
-  - mDNS tiết lộ node trong LAN; tránh bật trong môi trường không an toàn.
+  - The Ed25519 private key is stored on disk by default. For production, consider keystores or external KMS.
+- DHT exposure:
+  - Advertising on DHT makes the node discoverable; choose namespace carefully for public services.
+- mDNS leakage:
+  - mDNS broadcasts presence on LAN; avoid enabling it in untrusted networks.
 
 9) Testing & observability
 
 - Unit tests:
-  - Mock `host.Host`, `pubsub.Subscription` để test `handleStream`, `SendMessage`, session routing.
+  - Mock `host.Host` and pubsub subscriptions to test `handleStream`, `SendMessage`, and session routing.
 - Integration tests:
-  - Khởi nhiều nodes (container/VM) trong cùng mạng để kiểm tra mDNS/pubsub interactions.
-  - Khởi cluster nhỏ (3 nodes) với bootstrap peers để thử DHT advertise/find.
+  - Spin up multiple nodes in containers or VMs to validate mDNS/pubsub behaviour.
+  - Create a small cluster (3 nodes) with bootstrap peers to exercise DHT advertise/find.
 - Observability:
-  - Logs: structured logs (logrus) cho các event connect/disconnect, message dropped, discovery errors.
-  - Metrics: counters for messages_received/dropped, peers_discovered, connect_success/fail, pubsub/topic_peers.
+  - Structured logs (logrus) for connect/disconnect, message drop, discovery errors.
+  - Metrics: counters for `messages_received`, `messages_dropped`, `peers_discovered`, `connect_success/fail`, and `pubsub_topic_peers`.
 
-10) Mở rộng & gợi ý kiến trúc
+10) Extensions & architectural suggestions
 
-- Make Namespace configurable: dùng DiscoveryConfig.Namespace thay vì hằng cứng.
+- Make `Namespace` configurable using `DiscoveryConfig.Namespace` instead of a hard-coded constant.
 - Backpressure & reliability:
-  - Đổi non-blocking enqueue thành bounded worker pool hoặc retry với backoff.
-  - Expose circuit-breaker cho các queues/handlers nếu hệ thống bị overload.
+  - Replace non-blocking enqueues with a bounded worker pool or retry/backoff to reduce message loss.
+  - Provide a circuit-breaker for overloaded queues/handlers.
 - Pluggable transports:
-  - Tách transport layer để hỗ trợ quic/tcp/relayed transports cấu hình runtime.
+  - Decouple transport layer to support QUIC/TCP/relay transports via runtime configuration.
 - Permissioning & ACLs:
-  - Thêm optional allowlist/denylist cho peer ids hoặc rate-limit per-peer.
+  - Add optional allowlist/denylist for peer ids and per-peer rate limiting.
 - Metrics & tracing:
-  - Thêm OpenTelemetry traces for message flows and PubSub events.
+  - Add OpenTelemetry traces for message flows and PubSub events.
 
 ---
 
-11) Sơ đồ kiến trúc (textual)
+11) Architectural diagram (textual)
 
 P2P Host
   ├─ Discovery (DHT + mDNS)
@@ -205,7 +207,7 @@ Message flows:
 
 ---
 
-12) Tài liệu tham khảo mã nguồn (vị trí files)
+12) Source references (file locations)
 
 - internal/p2p/host.go
 - internal/p2p/discovery.go

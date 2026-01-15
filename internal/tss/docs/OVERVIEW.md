@@ -1,60 +1,62 @@
-# Tổng quan module TSS
+# TSS module overview
 
-Tài liệu này mô tả tổng quan về module `tss` trong dự án — mục tiêu, kiến trúc chính, luồng xử lý, giao diện quan trọng và hướng dẫn vận hành cơ bản. Mục đích là giúp người phát triển mới nhanh chóng nắm được cách module tổ chức và tích hợp với các phần khác của hệ thống.
+This document provides an overview of the `tss` module in the project: goals, main architecture, processing flows, important interfaces, and basic operational guidance. It's intended to help new developers quickly understand how the module is organized and how it integrates with other parts of the system.
 
-## Mục tiêu
+## Goals
 
-Module `tss` (Threshold Signature Scheme) cung cấp các thành phần để thực hiện các giao thức chữ ký phân tán: tạo khóa (key generation), tái phân chia khóa (resharing), ký (signing) và điều phối (coordinator). Các mục tiêu chính:
+The `tss` (Threshold Signature Scheme) module supplies components to run distributed ECDSA/TSS protocols: key generation, resharing, signing, and coordination. Its primary goals are:
 
-- Thực hiện các giao thức TSS an toàn giữa nhiều bên (parties).
-- Tách rõ trách nhiệm giữa điều phối, logic giao thức và lớp mạng/P2P.
-- Cung cấp API nội bộ để các component khác (ví dụ `wallet`, `api`) sử dụng.
+- Implement secure multi-party TSS protocols.
+- Separate responsibilities between coordination, protocol logic, and network/P2P layer.
+- Expose internal APIs for other components (for example `wallet`, `api`) to use.
 
-## Kiến trúc chính
+## High-level architecture
 
-Các file chính trong `internal/tss` và vai trò của chúng:
+Key files inside `internal/tss` and their responsibilities:
 
-- `coordinator.go`: logic điều phối cho các phiên TSS (ví dụ gom các node, khởi tạo phiên, quản lý trạng thái phiên). Coordinator thường chịu trách nhiệm thu thập các thông tin meta, khởi động protocol run và xử lý lỗi chung.
-- `keygen.go`: cài đặt luồng tạo khóa phân tán (key generation). Chứa các hàm để khởi tạo protocol tạo khóa mới giữa các parties.
-- `resharing.go`: cài đặt luồng resharing (tái phân chia khóa) khi cần thay đổi tập parties hoặc tham số threshold.
-- `signing.go`: cài đặt luồng ký phân tán — phối hợp giữa nhiều bên để sinh chữ ký cho một thông điệp.
-- `party.go`: biểu diễn các đối tượng `party` (một node tham gia protocol) — quản lý trạng thái cục bộ, tham số, và interface để nhận/gửi message của protocol.
+- `coordinator.go`: Coordinator logic for TSS sessions — grouping nodes, creating sessions, tracking session lifecycle and coordinating start/ready signals. The coordinator gathers metadata, triggers protocol runs and handles common session-level errors.
+- `keygen.go`: Implements the key generation flow. Contains helpers and session management for distributed key generation among parties.
+- `resharing.go`: Implements resharing flows used to redistribute shares when participants or thresholds change.
+- `signing.go`: Implements distributed signing flows — coordination and session handling to produce signatures across parties.
+- `party.go`: Represents a `party` (a local participant in a protocol) and provides local state management, parameters and the interface for processing incoming/outgoing protocol messages.
 
-Lưu ý: Module không trực tiếp làm việc với mạng P2P; thay vào đó nó được tích hợp với `internal/p2p` thông qua các handlers (xem `internal/api` và `internal/p2p`) để gửi/nhận message giữa parties.
+Note: the TSS module itself does not implement raw P2P transport. It integrates with the `internal/p2p` layer through message handlers (see `internal/api` and `internal/p2p`) to exchange protocol messages between parties.
 
-## Luồng xử lý (overview)
+## Processing flow (overview)
 
-1. Khởi tạo node: thành phần `node` (ở `internal/p2p`) khởi tạo host P2P và đăng ký handlers.
-2. Khởi tạo phiên TSS: một client (ví dụ wallet hoặc API) gửi request tạo khóa / ký tới module API.
-3. Coordinator: tạo `session`/`round` mới, xác định danh sách parties tham gia và phân phối thông tin khởi tạo.
-4. Parties: mỗi party khởi tạo trạng thái cục bộ (`party.go`), thực hiện các bước giao thức (chia sẻ giá trị, tính toán cục bộ) và gửi message qua P2P.
-5. Kết thúc: sau khi đạt điều kiện kết thúc giao thức (ví dụ đủ shares hoặc đạt threshold), parties hợp nhất kết quả (private shares / signature) và trả về kết quả cho caller.
+A typical high-level flow is:
 
-## Giao diện quan trọng và entry points
+1. Node startup: the node's P2P `node` component (in `internal/p2p`) initializes the P2P host and registers message handlers.
+2. Session creation: a client (for example the wallet service or an HTTP API) requests a keygen/sign/reshare operation through the API layer.
+3. Coordinator: the coordinator creates a new session/round, determines the set of participating parties and broadcasts/initiate the session setup.
+4. Parties: each party prepares local state (via `party.go`), performs local protocol steps, and sends/receives protocol messages over P2P.
+5. Completion: when the protocol reaches completion conditions (e.g., enough shares or threshold achieved), parties assemble results (key share / signature) and return the outcome to the caller.
 
-- Các handler trong `internal/api` (ví dụ `keygen_handlers.go`, `signing_handlers.go`) là điểm kết nối giữa API/HTTP/CLI với logic TSS. Những handler này khởi tạo hoặc điều hướng các cuộc gọi tới `tss` layer.
-- `coordinator.go` cung cấp API cho việc tạo và quản lý phiên (sessions). Các component bên ngoài hiếm khi gọi trực tiếp `party` mà thay vào đó thông qua coordinator hoặc các handler chuyên dụng.
+## Important interfaces and entry points
 
-## Dữ liệu & Lưu trữ
+- API handlers in `internal/api` (for example `keygen_handlers.go`, `signing_handlers.go`) are the integration points between external clients (HTTP/CLI) and the TSS logic. These handlers validate input and call into the `tss` layer.
+- `coordinator.go` exposes APIs to create and manage sessions. External components rarely interact directly with low-level `party` objects; instead they go through the coordinator or dedicated manager APIs.
 
-- Module TSS cần lưu trữ thông tin khóa cục bộ (keyshares), trạng thái session và thông tin phiên. Trong dự án, phần lưu trữ cụ thể nằm ở `internal/storage` (ví dụ `keyshare_repo.go`, `session_repo.go`).
-- Lưu trữ phải được bảo mật (phân quyền truy cập, mã hóa khi cần). Kiểm tra `internal/storage/LEVELDB.md` để biết thiết lập LevelDB mặc định.
+## Data and storage
 
-## Cấu hình
+- The TSS module must persist local key share data, session state, and session metadata. In this project those responsibilities are implemented in `internal/storage` (for example `keyshare_repo.go`, `session_repo.go`).
+- Storage must be protected (access control, encryption at rest when required). See `internal/storage/LEVELDB.md` for the default LevelDB setup used by the project.
 
-- Các tham số node (peer addresses, host config) nằm trong thư mục `configs/` (ví dụ `node1.yaml`, `node2.yaml`).
-- Tham số chuyên biệt cho TSS thường được cấu hình qua code hoặc tập tin cấu hình cấp cao hơn; kiểm tra `internal/config/config.go` để xem cách cấu hình được load vào các thành phần.
+## Configuration
 
-## Testing & Debug
+- Node configuration (peer addresses, host options) live in the `configs/` directory (e.g. `node1.yaml`, `node2.yaml`).
+- TSS-specific parameters are typically provided via code or top-level configuration; check `internal/config/config.go` to see how configuration is loaded and propagated.
 
-- Unit tests và mock handlers: thư mục `internal/api` có các file `fake_*_handlers.go` dùng để viết test và giả lập môi trường coordinator/party.
-- Khi debug protocol, bật log chi tiết (verbose) ở tầng P2P và TSS để theo dõi message giữa parties.
-- Một chiến lược tốt: tạo test end-to-end nhỏ (ví dụ 3 parties) chạy trên localhost với các config `node*.yaml` và quan sát log để xác minh các bước keygen/resharing/signing.
+## Testing and debugging
 
-## Các vấn đề thường gặp
+- Unit tests and fake handlers: the `internal/api` package contains `fake_*_handlers.go` files used for unit and integration tests to simulate coordinator and party behavior.
+- When debugging protocol executions, enable verbose logging at the P2P and TSS layers to inspect messages exchanged between parties.
+- A recommended testing strategy is to run small end-to-end scenarios (for example 3 parties) locally using the `node*.yaml` configs and inspect logs to validate keygen/resharing/sign flows.
 
-- Không đủ parties online: protocol dừng ở giữa chừng — cần retry hoặc reconfigure participants.
-- Phiên bị treo do message mất thứ tự hoặc timeout — tăng timeout hoặc thêm cơ chế tái truyền.
-- Lỗi lưu trữ/corrupt keyshare — cung cấp backup/đồng bộ hóa an toàn.
+## Common issues
+
+- Not enough parties online: protocols may stall or fail; retrying or reconfiguring the participant set may be necessary.
+- Session stalls due to message ordering or timeouts: increase timeouts or implement retransmission and ordering guarantees.
+- Storage corruption or keyshare loss: ensure secure backups and safe synchronization strategies.
 
 ---

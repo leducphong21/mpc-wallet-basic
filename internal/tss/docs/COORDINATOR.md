@@ -1,181 +1,191 @@
-# Tài liệu: coordinator.go
+# Document: coordinator.go
 
-Tài liệu này mô tả `internal/tss/coordinator.go` — thành phần điều phối (Coordinator) chịu trách nhiệm khởi tạo, thu thập trạng thái "ready" và phát tín hiệu bắt đầu các phiên TSS (keygen, signing, resharing). Tài liệu theo format giống `KEYGEN.md` (Tiếng Việt) và có phần mở rộng: giải thích ý nghĩa chi tiết của các loại tin nhắn điều phối (message types).
+This document describes `internal/tss/coordinator.go` — the Coordinator component that is responsible for initiating, collecting "ready" states, and issuing start signals for TSS sessions (keygen, signing, resharing). The format follows the style of `KEYGEN.md` and adds an extended section explaining the meanings of coordinator message types.
 
-## Mục lục
-- Tổng quan
-- Các hằng số (message types) và ý nghĩa
-- Các struct chính
-- Luồng hoạt động (lifecycle) cho Keygen / Signing
-- Các handler (xử lý message) — hành vi và side-effects
-- Trạng thái chờ (PendingSession) và persist
-- Đồng bộ hoá, timeout và lỗi
-- Edge cases & gợi ý cải tiến
-- Tóm tắt nhanh (cheat-sheet)
+## Table of Contents
+- Overview
+- Message types (constants) and their meanings
+- Main structs
+- Lifecycle flows for Keygen / Signing
+- Handlers (message processing) — behavior and side-effects
+- PendingSession state and persistence
+- Synchronization, timeouts and errors
+- Edge cases & improvement suggestions
+- Quick cheatsheet
 
-## Tổng quan
-`Coordinator` là lớp kết nối giữa lớp mạng P2P và các manager TSS (KeygenManager, SigningManager, ResharingManager). Nhiệm vụ chính:
-- Tiếp nhận các yêu cầu khởi tạo phiên từ API (InitiateKeygen / InitiateSign) và phát thông điệp khởi tạo (broadcast) ra mạng.
-- Lắng nghe các thông điệp tham gia / ready / start từ các node khác để chờ khi tất cả parties sẵn sàng.
-- Khi đủ mọi parties ready, phát tín hiệu start để các node bắt đầu protocol TSS.
-- Định tuyến các tin nhắn vòng TSS (MsgTypeTSSRound) tới message manager/session handler phù hợp.
+## Overview
 
-Coordinator giữ một map các `PendingSession` (phiên đang chờ các node ready) để theo dõi tình trạng trước khi protocol TSS thực sự bắt đầu.
+The `Coordinator` is the component that sits between the P2P network layer and the TSS managers (KeygenManager, SigningManager, ResharingManager). Its responsibilities are:
+- Accept initiation requests for sessions (InitiateKeygen / InitiateSign) and broadcast the corresponding init messages on the network.
+- Listen for join/ready/start messages from peers and wait until all parties are ready.
+- When all parties are ready, broadcast a Start message so nodes begin the TSS protocol.
+- Route TSS round messages (data-plane messages) to the appropriate session handlers.
 
-## Các hằng số (message types) và ý nghĩa
-Phần này giải thích từng Message Type được định nghĩa trong `coordinator.go`. Với mỗi loại, mô tả ý nghĩa, ai produce, ai consume và khi nào dùng.
+The Coordinator keeps an in-memory map of `PendingSession` entries to track the state before a session actually begins running.
 
-- `MsgTypeKeygenInit = "keygen_init"`
-  - Ý nghĩa: Thông điệp khởi tạo một phiên tạo khoá phân tán (key generation).
-  - Producer: node phát (initiator) khi gọi `InitiateKeygen`.
-  - Consumer: tất cả node được liệt kê trong `PartyIDs` (các party tham gia keygen). Non-party có thể bỏ qua tin nhắn.
-  - Nội dung: `KeygenInitMessage` (SessionID, WalletID, WalletName, Threshold, TotalParts, PartyIDs, Initiator).
-  - Khi dùng: để khởi động bước chuẩn bị (prepare) trên mọi node — các node nhận sẽ gọi `keygenMgr.PrepareKeygen` để tạo session và bật handler tin nhắn.
+## Message types (constants) and meanings
 
-- `MsgTypeKeygenJoin = "keygen_join"`
-  - Ý nghĩa: (tương thích cũ) thông báo một node muốn tham gia phiên keygen.
-  - Producer: node client hoặc coordinator (tùy triển khai cũ).
-  - Consumer: Coordinator (để mark node joined) / các peer khác nếu broadcast.
-  - Nội dung: `JoinMessage` (SessionID, PartyID).
-  - Khi dùng: hiếm trong code hiện tại; coordinator vẫn lắng nghe để hỗ trợ backward-compat.
+This section explains each Message Type defined in `coordinator.go`. For each type we describe its meaning, who produces it, who consumes it, and when it's used.
 
-- `MsgTypeKeygenReady = "keygen_ready"`
-  - Ý nghĩa: Node báo rằng đã chuẩn bị xong cho phiên keygen (prepared and able to receive TSS messages).
-  - Producer: mỗi node sau khi `PrepareKeygen` thành công sẽ broadcast `ReadyMessage`.
-  - Consumer: Coordinator (để cập nhật `PendingSession.ReadyNodes`) và các peer khác (tùy dùng).
-  - Nội dung: `ReadyMessage` (SessionID, PartyID, ReadyList optional).
-  - Khi dùng: dùng để triển khai "barrier" — coordinator đợi tất cả party IDs trong InitMsg đã ready trước khi gửi Start.
+- `MsgTypeKeygenInit = "keygen_init"
+  - Meaning: Initiates a distributed key generation session.
+  - Producer: the initiator node calling `InitiateKeygen`.
+  - Consumers: all nodes listed in `PartyIDs` (non-parties may ignore the message).
+  - Payload: `KeygenInitMessage` (SessionID, WalletID, WalletName, Threshold, TotalParts, PartyIDs, Initiator).
+  - When used: to trigger preparation steps on all participating nodes (they will call `keygenMgr.PrepareKeygen` to create a session and register handlers).
 
-- `MsgTypeKeygenStart = "keygen_start"`
-  - Ý nghĩa: Tín hiệu bắt đầu protocol keygen — khi coordinator xác nhận mọi node đã ready.
-  - Producer: coordinator (thường là initiator hoặc node được ấn định) sau khi tất cả Ready nhận đủ.
-  - Consumer: mọi party trong phiên — khi nhận, các node lấy session từ KeygenManager và gọi `session.Start()`.
-  - Nội dung: `StartMessage` (SessionID).
-  - Khi dùng: đây là cờ để chuyển từ trạng thái "prepared" sang "running" (thực thi `party.Start()`).
+- `MsgTypeKeygenJoin = "keygen_join"
+  - Meaning: (legacy/compatibility) indicates a node wants to join the keygen session.
+  - Producer: client or coordinator (legacy flows).
+  - Consumer: Coordinator (to mark node as joined) / peers if broadcast.
+  - Payload: `JoinMessage` (SessionID, PartyID).
+  - When used: rarely used in current code; coordinator still listens for backwards compatibility.
 
-- `MsgTypeSignInit = "sign_init"`
-  - Ý nghĩa: Thông báo khởi tạo một phiên ký phân tán.
-  - Producer: node initiator gọi `InitiateSign`.
-  - Consumer: các node trong danh sách `PartyIDs` (những người tham gia ký).
-  - Nội dung: `SignInitMessage` (SessionID, WalletID, Message, PartyIDs, Initiator).
-  - Khi dùng: để mọi node chuẩn bị session ký (`signingMgr.PrepareSigning`) và sau đó gửi ready.
+- `MsgTypeKeygenReady = "keygen_ready"
+  - Meaning: A node announces it has prepared and is ready to participate in keygen.
+  - Producer: each node after successful `PrepareKeygen` broadcasts a `ReadyMessage`.
+  - Consumer: Coordinator (to update `PendingSession.ReadyNodes`) and optionally peers.
+  - Payload: `ReadyMessage` (SessionID, PartyID, ReadyList optional).
+  - When used: to implement a barrier — the coordinator waits until all party IDs in the Init message are marked as ready before sending Start.
 
-- `MsgTypeSignJoin = "sign_join"`
-  - Ý nghĩa: (tương thích cũ) thông báo join cho signing.
-  - Producer: client / nodes cũ.
+- `MsgTypeKeygenStart = "keygen_start"
+  - Meaning: Signal to start the keygen protocol once all parties are ready.
+  - Producer: Coordinator (often the initiator or a designated node) after all Ready messages are collected.
+  - Consumers: all parties in the session; upon receiving this message nodes will fetch the session from the manager and call `session.Start()`.
+  - Payload: `StartMessage` (SessionID).
+  - When used: this transitions a session from "prepared" to "running" (i.e., calling `party.Start()`).
+
+- `MsgTypeSignInit = "sign_init"
+  - Meaning: Initiates a distributed signing session.
+  - Producer: the initiating node calling `InitiateSign`.
+  - Consumers: nodes listed in `PartyIDs` (participants in the signing).
+  - Payload: `SignInitMessage` (SessionID, WalletID, Message, PartyIDs, Initiator).
+  - When used: for peers to prepare signing sessions (`signingMgr.PrepareSigning`) and then send Ready.
+
+- `MsgTypeSignJoin = "sign_join"
+  - Meaning: (legacy/compatibility) join notification for signing.
+  - Producer: client / older nodes.
   - Consumer: Coordinator / peers.
-  - Khi dùng: ít dùng trong luồng hiện tại nhưng để giữ tương thích.
+  - When used: seldom used in modern flows but kept for compatibility.
 
-- `MsgTypeSignReady = "sign_ready"`
-  - Ý nghĩa: Node báo đã sẵn sàng cho phiên ký.
-  - Producer: node sau khi `PrepareSigning` thành công.
-  - Consumer: Coordinator (đếm ready nodes).
-  - Nội dung: `ReadyMessage`.
-  - Khi dùng: coordinator đợi đủ ready rồi phát `MsgTypeSignStart`.
+- `MsgTypeSignReady = "sign_ready"
+  - Meaning: Node announces it is ready for a signing session.
+  - Producer: node after successful `PrepareSigning`.
+  - Consumer: Coordinator (counts ready nodes).
+  - Payload: `ReadyMessage`.
+  - When used: coordinator waits for enough Ready messages and then emits `MsgTypeSignStart`.
 
-- `MsgTypeSignStart = "sign_start"`
-  - Ý nghĩa: Tín hiệu bắt đầu protocol signing.
-  - Producer: Coordinator (hoặc initiator sau khi đủ nodes ready).
-  - Consumer: Các party signing — khi nhận sẽ gọi `SigningSession.Start()`.
-  - Nội dung: `StartMessage`.
+- `MsgTypeSignStart = "sign_start"
+  - Meaning: Signal to start the signing protocol.
+  - Producer: Coordinator (or initiator after enough Ready messages).
+  - Consumer: signing parties — on receipt they call `SigningSession.Start()`.
+  - Payload: `StartMessage`.
 
-- `MsgTypeReshareInit = "reshare_init"` và `MsgTypeReshareJoin = "reshare_join"`
-  - Ý nghĩa: (được khai báo nhưng trong file hiện tại coordinator chỉ định nghĩa hằng số) dùng để khởi tạo/ tham gia resharing (tái phân phối key share) nếu triển khai.
-  - Producer/Consumer: tương tự Keygen/Sign init/join nhưng với payload resharing (old/new party lists, thresholds).
+- `MsgTypeReshareInit = "reshare_init"` and `MsgTypeReshareJoin = "reshare_join"
+  - Meaning: Declared message types for resharing (redistributing key shares). In the current code the constants exist; handlers may be added following the same patterns as keygen/sign.
+  - Producers/Consumers: similar to Keygen/Sign init/join but with resharing payloads (old/new party lists, thresholds).
 
-- `MsgTypeTSSRound = "tss_round"`
-  - Ý nghĩa: Tin nhắn vòng (round) của chính protocol TSS — chứa wire bytes của `tss-lib` (đã được bọc `MessageWrapper`).
-  - Producer: node (local `party`) khi emit message (qua `outChan` và `SerializeMessage`), hoặc P2P broker khi forward.
-  - Consumer: Coordinator -> `msgManager.SendToSession` để chuyển tin nhắn đến handler session tương ứng (đã được tạo bởi manager khi Prepare).
-  - Nội dung: `types.P2PMessage` với `Type = MsgTypeTSSRound`, `SessionID`, `Data` (JSON bytes of MessageWrapper)
-  - Khi dùng: tất cả traffic round-to-round giao tiếp giữa các parties sẽ dùng message type này để định tuyến đến session.
+- `MsgTypeTSSRound = "tss_round"
+  - Meaning: A TSS protocol round message — contains wire bytes from `tss-lib` wrapped in a `MessageWrapper`.
+  - Producer: local `party` when emitting a message (via outChan and serialization), or the P2P broker when forwarding.
+  - Consumer: Coordinator -> `msgManager.SendToSession` to deliver the message to the appropriate session handler created during Prepare.
+  - Payload: `types.P2PMessage` with `Type = MsgTypeTSSRound`, `SessionID`, `Data` (JSON bytes of MessageWrapper).
+  - When used: all round-to-round traffic between parties uses this message type for routing to sessions.
 
-> Ghi chú chung: Các message Init/Ready/Start là control-plane (coordinator-level). `MsgTypeTSSRound` là data-plane (giao tiếp thực thi protocol). Coordinator xử lý control-plane messages để quản lý lifecycle; TSS messages được định tuyến qua msgManager tới sessions.
+> Note: Init/Ready/Start messages form the control-plane (coordinator-level). `MsgTypeTSSRound` is the data-plane (protocol execution). The Coordinator processes control-plane messages to manage lifecycle; TSS messages are routed through the message manager to sessions.
 
-## Các struct chính
+## Main structs
+
 - `Coordinator`
-  - Các field chính: `p2pHost *p2p.P2PHost`, `msgManager *p2p.MessageManager`, `keygenMgr *KeygenManager`, `signingMgr *SigningManager`, `resharingMgr *ResharingManager`, `localNodeID string`.
-  - `pendingSessions map[string]*PendingSession` để theo dõi các phiên chưa bắt đầu (đang chờ ready).
-  - `ctx` và `cancel` để huỷ coordinator.
-  - `log *logrus.Entry` cho logging.
+  - Key fields: `p2pHost *p2p.P2PHost`, `msgManager *p2p.MessageManager`, `keygenMgr *KeygenManager`, `signingMgr *SigningManager`, `resharingMgr *ResharingManager`, `localNodeID string`.
+  - `pendingSessions map[string]*PendingSession` to track sessions that have been prepared but not started.
+  - `ctx` and `cancel` for coordinator lifecycle cancellation.
+  - `log *logrus.Entry` for logging.
 
 - `PendingSession`
-  - ID, Type ("keygen"/"sign"/"reshare"), `InitMsg` (interface{} giữ KeygenInitMessage hoặc SignInitMessage), `ReadyNodes map[string]bool`, `StartTime`.
-  - Mục đích: lưu trạng thái tạm thời trước khi phiên chuyển sang running.
+  - Fields: ID, Type ("keygen"/"sign"/"reshare"), `InitMsg` (interface{} holding either `KeygenInitMessage` or `SignInitMessage`), `ReadyNodes map[string]bool`, `StartTime`.
+  - Purpose: store temporary state before the session transitions to running.
 
-## Luồng hoạt động (lifecycle)
-Dưới đây mô tả flow điển hình cho Keygen và Signing — resharing tương tự khái niệm.
+## Lifecycle flows (Keygen / Signing)
 
-1) Initiator gọi API `InitiateKeygen` / `InitiateSign`:
-   - Coordinator nhận request, tạo `SessionID`, tạo `InitMessage` tương ứng và lưu `PendingSession`.
-   - Coordinator broadcast `InitMessage` (MsgTypeKeygenInit / MsgTypeSignInit) tới P2P.
-   - Coordinator gọi `PrepareKeygen` / `PrepareSigning` cục bộ cho chính node initiator để tạo session handler (nhận TSS messages sau này).
-   - Node initiator đánh dấu bản thân sẵn sàng (pending.ReadyNodes[localNodeID]=true) và chờ các ready messages từ các node khác.
+Below is the typical flow for Keygen and Signing — resharing follows the same pattern.
 
-2) Peers nhận `InitMessage`:
-   - Mỗi peer kiểm tra xem local node có nằm trong `PartyIDs`. Nếu có, peer gọi `PrepareKeygen` / `PrepareSigning` để tạo session handler và sau đó broadcast `ReadyMessage` (MsgTypeKeygenReady / MsgTypeSignReady).
-   - Coordinator lắng nghe `ReadyMessage` và cập nhật `PendingSession.ReadyNodes`.
+1) Initiator calls API `InitiateKeygen` / `InitiateSign`:
+   - Coordinator creates a `SessionID` and an `InitMessage` and stores a `PendingSession` entry.
+   - Coordinator broadcasts the `InitMessage` (MsgTypeKeygenInit / MsgTypeSignInit) over the P2P network.
+   - Coordinator calls `PrepareKeygen` / `PrepareSigning` locally for the initiator node to create the local session handler (so it can receive TSS messages later).
+   - The initiator marks itself ready (e.g., `pending.ReadyNodes[localNodeID] = true`) and waits for Ready messages from peers.
 
-3) Khi coordinator thấy tất cả `PartyIDs` đã ready (kiểm tra `pending.ReadyNodes`), coordinator broadcast `StartMessage` (MsgTypeKeygenStart / MsgTypeSignStart).
-   - Mỗi peer khi nhận Start lấy session (manager.GetSession) và gọi `session.Start()` — chuyển session từ prepared -> running (tạo party, party.Start()).
+2) Peers receive the `InitMessage`:
+   - Each peer checks whether it is included in `PartyIDs`. If yes, the peer calls `PrepareKeygen` / `PrepareSigning` to create its session handler and then broadcasts a `ReadyMessage` (MsgTypeKeygenReady / MsgTypeSignReady).
+   - The Coordinator listens for `ReadyMessage` messages and updates `PendingSession.ReadyNodes` accordingly.
 
-4) Protocol TSS chạy — tất cả TSS round messages (MsgTypeTSSRound) được gửi/nhận thông qua message manager và session handlers. Coordinator đóng vai trò định tuyến control messages, không can thiệp vào wire bytes TSS.
+3) Once the Coordinator sees that all `PartyIDs` are ready (by checking `pending.ReadyNodes`), it broadcasts a `StartMessage` (MsgTypeKeygenStart / MsgTypeSignStart).
+   - On receiving Start, each peer retrieves its session (via manager.GetSession) and calls `session.Start()` — transitioning the session from prepared to running (which creates the party and calls `party.Start()`).
 
-## Các handler (xử lý message) — hành vi và side-effects
-Coordinator đăng ký handler cho các message types khi `Start()`:
+4) The TSS protocol runs — all TSS round messages (MsgTypeTSSRound) are sent and received via the message manager and session handlers. The Coordinator acts only as control-plane manager and router for TSS messages; it does not interpret the wire bytes of the protocol.
+
+## Handlers (message processing) — behavior and side-effects
+
+The Coordinator registers handlers for the message types when it `Start()`s. Typical handlers include:
 
 - `handleKeygenInit` / `handleSignInit`:
-  - Unmarshal init message.
-  - Nếu local node nằm trong PartyIDs thì tạo PendingSession và gọi manager.Prepare* để tạo session handler.
-  - Sau Prepare thành công, gửi `ReadyMessage` để thông báo.
-  - Side-effects: persist PendingSession in-memory; gọi manager.Prepare* (tạo P2P session handler và lưu trạng thái session vào repo).
+  - Unmarshal the init message.
+  - If the local node is in `PartyIDs` then create a `PendingSession`, call manager.Prepare* to create the session handler.
+  - After successful Prepare, broadcast a `ReadyMessage` to announce readiness.
+  - Side-effects: create or update an in-memory `PendingSession`; call manager.Prepare* which registers the session and message handlers.
 
 - `handleKeygenReady` / `handleSignReady`:
-  - Unmarshal ReadyMessage và set pending.ReadyNodes[PartyID] = true.
-  - Side-effects: cập nhật in-memory map; không persist.
+  - Unmarshal `ReadyMessage` and set `pending.ReadyNodes[PartyID] = true`.
+  - Side-effects: update in-memory `pendingSessions`. No persistent storage changes.
 
 - `handleKeygenStart` / `handleSignStart`:
-  - Unmarshal StartMessage, lấy session bằng manager.GetSession và gọi `session.Start()` nếu session tồn tại.
-  - Side-effects: khởi chạy TSS cục bộ (session.Start()).
+  - Unmarshal `StartMessage`, fetch the session via manager.GetSession and call `session.Start()` if the session exists.
+  - Side-effects: starts local TSS execution (`session.Start()`).
 
 - `handleTSSRound`:
-  - Nhận `types.P2PMessage` có Type = MsgTypeTSSRound và chỉ định định tuyến tới session thông qua `msgManager.SendToSession(msg.SessionID, msg)`.
-  - Nếu session không tồn tại -> log/debug và drop.
-  - Side-effects: không alter data; chỉ định tuyến.
+  - Receive a `types.P2PMessage` with Type = `MsgTypeTSSRound` and route it to the session via `msgManager.SendToSession(msg.SessionID, msg)`.
+  - If the session does not exist, log and drop the message.
+  - Side-effects: none (routing only).
 
-## Trạng thái chờ (PendingSession) và persist
-- `PendingSession` chỉ lưu in-memory trong `Coordinator.pendingSessions`.
-- Khi user gọi API `Initiate*`, coordinator tạo và persist session state cho manager (`sessionRepo.SaveSession`) trong bước Prepare* của manager — coordinator không trực tiếp ghi repository ngoài các hành động gián tiếp.
-- Coordinator expose helper `GetPendingSessionState` và `ListPendingSessionStates` để map `PendingSession` thành `types.SessionState` (dùng cho API/monitoring).
+## PendingSession and persistence
 
-## Đồng bộ hoá, timeout và lỗi
-- Coordinator sử dụng `sessionsMu` (RWMutex) để bảo vệ `pendingSessions` map (đọc/ghi concurrent-safe).
-- `waitForReady(ctx, sessionID, partyIDs)` chịu trách nhiệm chặn luồng initiator cho tới khi tất cả parties báo ready hoặc timeout (30s) hoặc ctx cancelled.
-- Khi `waitForReady` timeout/ctx cancelled -> trả lỗi và initiator có thể cleanup — hiện coordinator không tự động xoá `PendingSession` khi timeout; caller cần cleanup nếu muốn.
-- Kịch bản lỗi phổ biến:
-  - Một số node không phản hồi -> `waitForReady` timeout.
-  - Prepare fail (manager.Prepare* lỗi) -> coordinator log và trả lỗi cho caller.
-  - Broadcast message thất bại -> trả lỗi ngay từ Initiate*.
+- `PendingSession` is kept in-memory in `Coordinator.pendingSessions` only.
+- When a user calls `Initiate*`, the actual session object is created and stored by the manager in its session repo during the Prepare* step — the Coordinator does not directly persist session state beyond creating the PendingSession in-memory.
+- The Coordinator exposes helpers like `GetPendingSessionState` and `ListPendingSessionStates` which map `PendingSession` entries into `types.SessionState` for APIs and monitoring.
 
-## Edge cases & gợi ý cải tiến
-- Reentrancy / duplicate Init: nếu một initiator gửi Init message hai lần hoặc sessionID trùng, coordinator hiện ghi pendingSessions[sessionID] = pending mà không kiểm tra tồn tại trước — có thể kiểm tra duplicate và trả lỗi hoặc ignore.
-- Cleanup khi timeout: khi `waitForReady` timeout, nên xoá `PendingSession` hoặc đánh dấu failed; hiện code trả lỗi nhưng vẫn giữ pending session.
-- Authorization / authentication: hiện coordinator dựa vào node IDs — không có verify thêm (như signature trên init messages). Có thể thêm xác thực để tránh giả mạo initiator.
-- Backpressure & scale: Broadcast/Receive của ready/start trên PubSub heavy-load có chậm; có thể mở cấu hình timeout hoặc retry/backoff.
-- Support resharing: mặc dù có hằng số `MsgTypeReshareInit/Join`, coordinator chưa implement handlers cho resharing — có thể bổ sung tương tự keygen/sign flows.
-- Observability: thêm metrics (counters/time histograms) cho số sessions initiated, time-to-start, timeout occurrences.
+## Synchronization, timeouts and errors
 
-## Tóm tắt nhanh (cheat-sheet)
-- Control-plane messages: keygen_init / keygen_ready / keygen_start / sign_init / sign_ready / sign_start — dùng để đồng bộ lifecycle (prepare -> ready -> start).
-- Data-plane message: tss_round — chứa wire bytes TSS và được định tuyến tới session handler.
+- The Coordinator protects `pendingSessions` with a `sessionsMu` (RWMutex) for concurrent access.
+- A helper `waitForReady(ctx, sessionID, partyIDs)` blocks the initiator until all parties report ready, or until a timeout (default 30s) or context cancellation occurs.
+- When `waitForReady` times out or the context is cancelled, the function returns an error; currently the Coordinator does not automatically remove the `PendingSession` on timeout — callers are expected to handle cleanup if needed.
+
+Common error scenarios:
+- Some nodes do not respond -> `waitForReady` times out.
+- `Prepare*` fails (manager.Prepare* returns an error) -> Coordinator logs and returns an error to the initiator.
+- Broadcast fails -> Initiate* returns an error immediately.
+
+## Edge cases & improvement suggestions
+
+- Duplicate or reentrant Init: if an initiator sends the same Init message twice or uses a duplicate `SessionID`, the Coordinator currently overwrites `pendingSessions[sessionID]` without checking for existence. Consider rejecting duplicates or returning an error.
+- Cleanup on timeout: when `waitForReady` times out the Coordinator should optionally remove or mark the `PendingSession` as failed; current behavior leaves it in-memory.
+- Authentication: Init messages are currently trusted by node ID only — consider adding signatures or message-level authentication to prevent spoofing of initiators.
+- Backpressure & scale: broadcasting Ready/Start on the pubsub layer under heavy load can be slow; consider tuning timeouts and adding retries/backoff.
+- Resharing support: constants for `reshare` messages exist but flows/handlers for resharing are not implemented; add analogous handlers to keygen/sign flows.
+- Observability: add metrics (counters and histograms) to measure sessions initiated, time-to-start, and timeout rates.
+
+## Quick cheatsheet
+
+- Control-plane messages: `keygen_init`, `keygen_ready`, `keygen_start`, `sign_init`, `sign_ready`, `sign_start` — used to synchronize lifecycle (prepare -> ready -> start).
+- Data-plane message: `tss_round` — contains the TSS wire bytes and is routed to session handlers.
 - Flow: Initiate -> Broadcast Init -> Peers Prepare -> Broadcast Ready -> Coordinator waits -> Broadcast Start -> Sessions Start (session.Start -> party.Start)
-- Session lifecycle tracked in: Coordinator.pendingSessions (pre-start) và Manager.sessions (prepared/running)
+- Session lifecycle tracked in: `Coordinator.pendingSessions` (pre-start) and Manager sessions (prepared/running).
 
 ---
 
 ## Sequence diagram (Mermaid)
 
-Dưới đây là sơ đồ tuần tự (Mermaid) minh hoạ luồng điển hình: initiator broadcast Init, peers gọi Prepare, broadcast Ready, coordinator phát Start, rồi các session bắt đầu và trao đổi các TSS round messages.
+The following sequence diagram shows a typical flow: initiator broadcasts Init, peers call Prepare, broadcast Ready, coordinator emits Start, then sessions start and exchange TSS round messages.
 
 ```mermaid
 sequenceDiagram

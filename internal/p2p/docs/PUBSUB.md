@@ -1,210 +1,218 @@
-# Tài liệu: internal/p2p/pubsub.go
+# Document: internal/p2p/pubsub.go
 
-Tài liệu này mô tả chi tiết file `internal/p2p/pubsub.go` — mục đích, cấu trúc, API công khai, hành vi runtime, lưu ý vận hành và gợi ý cải tiến. Viết bằng tiếng Việt.
+This document describes `internal/p2p/pubsub.go` — the PubSub (GossipSub) wrapper used by the node. It explains purpose, public API, runtime behavior, concurrency notes, and improvement suggestions. The text is an English translation of the original Vietnamese document.
 
-Mục tiêu: cung cấp thông tin để bảo trì, mở rộng và debug phần PubSub (GossipSub) của node.
-
----
-
-Checklist công việc (tôi sẽ thực hiện):
-- [x] Mô tả tổng quan và mục đích của `pubsub.go`.
-- [x] Giải thích `PubSubManager` và `PubSubConfig` (trường, hành vi).
-- [x] Mô tả chi tiết các hàm chính: khởi tạo, Start/Stop, Subscribe/Unsubscribe, Publish, handlers, đọc vòng lặp, heartbeat.
-- [x] Nêu các lưu ý concurrency, edge-cases, và gợi ý cải tiến.
-- [x] Thêm ví dụ sử dụng ngắn.
+Goal: provide maintainers and contributors with a clear reference for the PubSubManager behavior, configuration, and common operational issues.
 
 ---
 
-## Tổng quan
-
-`pubsub.go` triển khai một wrapper quanh `libp2p` GossipSub (go-libp2p-pubsub). Mục đích chính:
-- Tạo và quản lý các topic (keygen/sign/broadcast/heartbeat và topic phiên động).
-- Đăng ký subscription để đọc tin, gắn handler cho từng loại message.
-- Đóng gói publish (gửi message) và broadcast cho session hoặc topic cụ thể.
-- Cung cấp kênh `IncomingChan()` để các thành phần khác tiêu thụ message nhận về.
-- Gửi heartbeat định kỳ lên topic `TopicHeartbeat`.
-
-Thiết kế nhắm tới: dễ đăng ký handler, tách việc đọc/giải mã message khỏi xử lý nghiệp vụ, và giảm rủi ro blocking bằng buffer/kênh non-blocking.
+Checklist before editing
+- [x] Translate the whole document to English.
+- [x] Keep the original structure and headings.
+- [x] Use safe pseudo-code blocks for examples so they don't get parsed as standalone Go files.
+- [x] Validate the edited file for formatting issues.
 
 ---
 
-## Các hằng số topic
+## Overview
+
+`pubsub.go` implements a thin wrapper around libp2p GossipSub (github.com/libp2p/go-libp2p-pubsub). The wrapper (named `PubSubManager`) centralizes topic management, subscription loops, message decoding, handler dispatch, and a periodic heartbeat publication.
+
+Responsibilities:
+- Create and manage topics used by the application (keygen, sign, broadcast, heartbeat and dynamic session topics).
+- Subscribe/unsubscribe to topics and spawn read loops per subscription.
+- Provide publish APIs for topics and session topics.
+- Expose an `IncomingChan()` that application code can consume for decoded and filtered messages.
+- Publish heartbeat messages periodically on the heartbeat topic.
+
+Design goals: separate decoding and routing from application handling, minimize blocking in read loops, and provide a simple handler registration model.
+
+---
+
+## Topic constants
 
 - `TopicKeygen` = "mpc/keygen"
 - `TopicSign` = "mpc/sign"
 - `TopicBroadcast` = "mpc/broadcast"
 - `TopicHeartbeat` = "mpc/heartbeat"
 
-Ngoài ra code tạo topic phiên động dạng `mpc/session/<sessionID>` khi cần.
+Dynamic session topics use the pattern: `mpc/session/<sessionID>`.
 
 ---
 
-## Struct chính
+## Key structs
 
-- `PubSubManager`
-  - host host.Host: libp2p Host để tạo PubSub và truy vấn peerstore.
-  - ps *pubsub.PubSub: instance GossipSub.
-  - ctx, cancel: quản lý vòng đời.
-  - nodeID string: id ứng dụng của node, dùng để so sánh trường `To` và `From` trong `types.P2PMessage`.
-  - topics map[string]*pubsub.Topic: topic đã join.
-  - subs map[string]*pubsub.Subscription: subscription cho topic.
-  - topicsMu sync.RWMutex: bảo vệ `topics`/`subs`.
-  - handlers map[string][]MessageHandler: map từ message type tới danh sách handler.
-  - handlerMu sync.RWMutex: bảo vệ `handlers`.
-  - incomingChan chan *types.P2PMessage: kênh buffer để đưa message tới tầng ứng dụng.
-  - log *logrus.Entry: logger.
+- PubSubManager
+  - `host host.Host` — libp2p Host used to create PubSub and query peerstore.
+  - `ps *pubsub.PubSub` — GossipSub instance.
+  - `ctx, cancel` — lifecycle context and cancel function.
+  - `nodeID string` — application-level node ID (used when validating `To`/`From`).
+  - `topics map[string]*pubsub.Topic` — joined topics.
+  - `subs map[string]*pubsub.Subscription` — subscriptions per topic.
+  - `topicsMu sync.RWMutex` — protects `topics` and `subs`.
+  - `handlers map[string][]MessageHandler` — mapping from message type to handler list.
+  - `handlerMu sync.RWMutex` — protects `handlers`.
+  - `incomingChan chan *types.P2PMessage` — buffered channel for decoded messages (default buffer size = 1000).
+  - `log *logrus.Entry` — logger.
 
-- `PubSubConfig` chứa các tuỳ chọn GossipSub (heartbeat interval, history, validate queue size, outbound queue size). Có hàm `DefaultPubSubConfig()` để trả về cấu hình mặc định.
+- PubSubConfig
+  - Contains GossipSub tuning parameters: heartbeat interval, history length, queue sizes, etc.
+  - `DefaultPubSubConfig()` returns recommended defaults.
+
+Handler type:
+- `type MessageHandler func(*types.P2PMessage) error`
 
 ---
 
-## Khởi tạo và lifecycle
+## Initialization and lifecycle
 
-- `NewPubSubManager(ctx context.Context, h host.Host, nodeID string, cfg *PubSubConfig) (*PubSubManager, error)`
-  - Tạo context con với cancel.
-  - Tạo `pubsub.NewGossipSub` với một số tuỳ chọn (signature policy, queue sizes).
-  - Khởi tạo maps, kênh `incomingChan` (buffer 1000) và logger.
-  - Trả về instance; không tự động subscribe topic — `Start()` sẽ subscribe các chủ đề mặc định.
+- `NewPubSubManager(ctx, host, nodeID, cfg) (*PubSubManager, error)`:
+  - Creates a child context.
+  - Instantiates `pubsub.NewGossipSub` with configuration options (signing policy, queue sizes, etc.).
+  - Initializes maps, `incomingChan`, and logger.
+  - Returns the manager instance. It does not subscribe to topics automatically — `Start()` will subscribe to the default topics.
 
-- `Start()`
-  - Đăng ký các topic mặc định (Keygen, Sign, Broadcast, Heartbeat) bằng `Subscribe()`.
-  - Khởi goroutine `heartbeatLoop()` để publish heartbeat định kỳ (mặc định 30s).
+- `Start()`:
+  - Subscribes to default topics (Keygen, Sign, Broadcast, Heartbeat) using `Subscribe()`.
+  - Starts `heartbeatLoop()` goroutine which periodically publishes a ping to the heartbeat topic (default: every 30s).
 
-- `Stop()`
-  - Huỷ context (cancel).
-  - Huỷ subscription, đóng topic, đóng `incomingChan`.
-  - Ghi log dừng service.
+- `Stop()`:
+  - Cancels the context, cancels subscriptions and closes topics, closes `incomingChan`, and logs shutdown.
+
+Note: `Start()` and `Stop()` are idempotent; `Subscribe` is implemented to be idempotent as well.
 
 ---
 
 ## Subscribe / Unsubscribe
 
-- `Subscribe(topicName string) error`
-  - Lock `topicsMu`, kiểm tra đã subscribe chưa, gọi `ps.Join(topicName)` và `topic.Subscribe()`.
-  - Lưu `topic` và `sub` vào maps và khởi goroutine `readLoop(topicName, sub)` để nhận message.
-  - Log sự kiện.
+- `Subscribe(topicName string) error`:
+  - Locks `topicsMu`, checks if already subscribed; if not: calls `ps.Join(topicName)` and `topic.Subscribe()`.
+  - Stores `topic` and `sub` in the maps and starts a `readLoop(topicName, sub)` goroutine to consume messages.
+  - Logs subscription events.
 
-- `Unsubscribe(topicName string) error`
-  - Huỷ `sub.Cancel()` và `topic.Close()` nếu tồn tại, xóa khỏi maps.
-  - Log sự kiện.
+- `Unsubscribe(topicName string) error`:
+  - Cancels the subscription (`sub.Cancel()`), closes the topic (`topic.Close()`), removes entries from the maps, and logs.
 
-Notes:
-- `Subscribe` đảm bảo idempotence (nếu đã subscribe thì trả về nil).
-- `SubscribeSession/UnsubscribeSession` là wrapper tạo topic `mpc/session/<sessionID>`.
+- Utility wrappers:
+  - `SubscribeSession(sessionID string)` / `UnsubscribeSession(sessionID string)` create the session topic name `mpc/session/<sessionID>` and call `Subscribe`/`Unsubscribe`.
+
+Implementation notes:
+- `Subscribe` is idempotent: if the topic is already joined, the call returns nil.
+- Each subscription spawns a dedicated read loop so a slow topic does not block other topics.
 
 ---
 
 ## Publish
 
-- `Publish(topicName string, msg *types.P2PMessage) error`
-  - Nếu chưa join topic, cố subscribe tự động.
-  - Gán `msg.From = psm.nodeID` và `msg.Timestamp = time.Now().UnixNano()`.
-  - Marshal JSON và `topic.Publish(ctx, data)`.
+- `Publish(topicName string, msg *types.P2PMessage) error`:
+  - If the manager has not joined the topic yet, it attempts to auto-subscribe to the topic.
+  - Sets `msg.From = psm.nodeID` and `msg.Timestamp = time.Now().UnixNano()`.
+  - Marshals the message to JSON and calls `topic.Publish(ctx, data)`.
 
-- `PublishToSession(sessionID string, msg *types.P2PMessage) error` là tiện ích gọi `Publish("mpc/session/"+sessionID, msg)`.
+- `PublishToSession(sessionID string, msg *types.P2PMessage) error` is a convenience wrapper that publishes to `mpc/session/<sessionID>`.
 
-Lưu ý:
-- Message được gửi dưới dạng JSON bytes. Trường `From` và `Timestamp` được override bởi sender.
-- Nếu topic chưa tồn tại, manager sẽ cố tạo nó; điều này giúp linh hoạt nhưng có thể làm tăng chi phí runtime.
-
----
-
-## Đọc tin nhắn: `readLoop`
-
-Hàm `readLoop(topicName string, sub *pubsub.Subscription)` chạy trong goroutine cho mỗi subscription:
-1. Gọi `sub.Next(ctx)` để lấy *pubsub.Message*.
-2. Nếu `msg.ReceivedFrom == psm.host.ID()` thì bỏ qua (skip self).
-3. Unmarshal `msg.Data` vào `types.P2PMessage`.
-4. Nếu `p2pMsg.To` không rỗng và khác `psm.nodeID` thì bỏ qua (message không dành cho node này).
-5. Ghi log debug rồi gọi `handleMessage(&p2pMsg)` để chạy handler đã đăng ký.
-6. Cố gắng enqueue message vào `incomingChan` (select với default):
-   - Nếu kênh đầy, log cảnh báo và drop message.
-
-Concurrency / robustness:
-- `readLoop` tiếp tục khi gặp lỗi đọc, trừ khi context đã huỷ.
-- Bỏ qua tin nhắn do chính node gửi để tránh xử lý lặp lại nội bộ.
+Notes:
+- Messages are published as JSON bytes. `From` and `Timestamp` are overwritten by the sender to ensure consistency.
+- Auto-creating topics on demand simplifies usage but may introduce runtime cost when many dynamic topics are created.
 
 ---
 
-## Xử lý message: `handleMessage`
+## Reading incoming messages: `readLoop`
 
-- Lấy danh sách handler cho `msg.Type` và gọi lần lượt; nếu handler trả lỗi thì log warn.
-- Handler có hình thức `type MessageHandler func(*types.P2PMessage) error` (định nghĩa trong code repo).
+For every subscription `readLoop(topicName, sub)` runs in a goroutine and performs:
+1. Call `sub.Next(ctx)` to receive a `*pubsub.Message`.
+2. Skip messages from self: if `msg.ReceivedFrom == psm.host.ID()` then continue.
+3. Unmarshal `msg.Data` into `types.P2PMessage`.
+4. If `p2pMsg.To` is non-empty and not equal to `psm.nodeID`, skip (not addressed to this node).
+5. Log debug details and call `handleMessage(&p2pMsg)` to invoke registered handlers.
+6. Attempt to enqueue the message into `incomingChan` using a non-blocking send (select with default):
+   - If channel is full, log a warning and drop the message.
 
-Gợi ý: handlers nên nhanh (không block lâu) vì `readLoop` đang gọi `handleMessage` đồng bộ; nếu cần xử lý nặng, handler nên spawn goroutine riêng.
+Read loop details:
+- The loop retries on recoverable errors and exits when the context is canceled.
+- Self-message skipping avoids processing messages this node published.
+
+---
+
+## Message handling: `handleMessage`
+
+- Retrieves handler list for `msg.Type` under `handlerMu` read lock.
+- Invokes handlers sequentially; if a handler returns an error, logs a warning but continues to the next handler.
+
+Important guidance:
+- `handleMessage` runs synchronously inside `readLoop`. Handlers must be fast or spawn background work to avoid delaying the read loop.
+- If multiple handlers are registered and one is slow, it will delay subsequent handlers. Consider using an async worker pool inside handlers for heavier work.
 
 ---
 
 ## Heartbeat
 
-- `heartbeatLoop()` gửi message `MsgTypePing` lên `TopicHeartbeat` mỗi 30s (sử dụng `Publish`).
-- Message chứa `Type: MsgTypePing`, `From: nodeID`, `Timestamp`.
+- `heartbeatLoop()` periodically publishes a `MsgTypePing` message on `TopicHeartbeat` (default interval: 30s).
+- The ping message contains `Type: MsgTypePing`, `From: nodeID`, and `Timestamp`.
+- Other nodes can listen for heartbeat pings and use them to update LastSeen or online status.
 
-Use-case: node khác có thể lắng nghe `TopicHeartbeat` để cập nhật trạng thái node (LastSeen/heartbeat).
-
----
-
-## Kênh incoming và API tiện ích
-
-- `IncomingChan() <-chan *types.P2PMessage` trả về kênh chỉ đọc để tầng ứng dụng tiêu thụ message đã được lọc và giải mã.
-- `GetTopicPeers(topicName string) []peer.ID` trả peers hiện đang trong topic (dùng `topic.ListPeers()`).
-- `GetAllPeers() []peer.ID` trả danh sách peers từ `ps.ListPeers(TopicBroadcast)`.
-
-Lưu ý: `GetAllPeers` dùng `TopicBroadcast` làm key; nếu hệ thống dùng topic khác, cần điều chỉnh.
+Make heartbeat interval configurable through `PubSubConfig` for production tuning.
 
 ---
 
-## Concurrency & Sự cố thường gặp
+## Incoming channel and utility APIs
 
-- Buffering: `incomingChan` có buffer lớn (1000) để giảm nguy cơ drop; tuy nhiên nếu consumer chậm hơn producer, kênh vẫn có thể đầy và message bị drop.
-- Non-blocking enqueue: readLoop dùng select default khi gửi vào `incomingChan`, vì vậy có thể mất message trong tình huống chịu tải cao.
-- Handlers đăng ký nhiều: `handleMessage` gọi handlers tuần tự; một handler chậm sẽ trì hoãn handler tiếp theo. Nếu handler chậm, hãy spawn goroutine bên trong handler.
-- Topic lifecycle: đóng topic (`topic.Close()`) và huỷ subscription (`sub.Cancel()`) cần được gọi đúng khi dừng để giải phóng tài nguyên.
-
----
-
-## Edge cases & Lưu ý bảo mật
-
-- Message authenticity/integrity: GossipSub hỗ trợ signature policy (`StrictSign`) trong `NewGossipSub`; tuy nhiên application-level vẫn nên kiểm tra `From` và nội dung message.
-- Topic flooding & resource: joining quá nhiều topic hoặc giữ nhiều subscription có thể tiêu tốn memory/bandwidth.
-- mpc payloads có thể nhạy cảm; cân nhắc mã hoá payload nếu cần privacy giữa peers.
+- `IncomingChan() <-chan *types.P2PMessage` returns the read-only channel that application code can use to consume decoded messages from all subscribed topics.
+- `GetTopicPeers(topic string) []peer.ID` returns peers currently in a topic (via `topic.ListPeers()`).
+- `GetAllPeers() []peer.ID` returns peers for a default topic (for example `TopicBroadcast`). Adjust as needed when using other topics.
 
 ---
 
-## Ví dụ sử dụng ngắn
+## Concurrency and common issues
 
-1) Khởi tạo và bắt đầu PubSubManager:
+- Buffering: `incomingChan` default buffer size is large (1000) to reduce drops, but if consumers are much slower than producers the channel can fill and messages will be dropped.
+- Non-blocking enqueue: `readLoop` uses a non-blocking send to `incomingChan` to avoid blocking the network read logic; this trades reliability for availability under overload.
+- Sequential handlers: `handleMessage` invokes handlers sequentially — a slow handler will delay others. Consider making handlers asynchronous or using a worker pool.
+- Topic lifecycle: ensure `Unsubscribe` and topic close are called correctly on shutdown to free resources.
 
-```go
+---
+
+## Edge cases & security notes
+
+- Message authenticity: GossipSub supports signing. Use `StrictSign` if you require signed messages. Additionally, application-level validation of `From` and message contents is recommended.
+- Topic flood: joining many topics or many peers per topic increases memory and bandwidth use. Restrict topic joins to what is necessary.
+- Sensitive payloads: if payloads contain secrets, consider encrypting or using an encrypted transport or KMS approaches.
+
+---
+
+## Short usage example
+
+1) Initialize and start PubSubManager (pseudo-code):
+
+```
+# Pseudo-code (illustrative only)
 cfg := p2p.DefaultPubSubConfig()
 psm, err := p2p.NewPubSubManager(ctx, host, myNodeID, cfg)
-if err != nil {
-    // xử lý lỗi
-}
+if err != nil { /* handle error */ }
 psm.Start()
 
-// Đăng handler cho loại message
 psm.RegisterHandler("keygen_round", func(msg *types.P2PMessage) error {
-    // xử lý message keygen
+    // handle keygen message
     return nil
 })
 
-// Đọc message từ incoming channel
+// Consume decoded incoming messages
 go func() {
     for msg := range psm.IncomingChan() {
-        // xử lý mọi message tới node
+        // handle every incoming message
     }
 }()
 
-// Publish đến topic
+// Publish to broadcast
 msg := &types.P2PMessage{Type: "broadcast", Data: payload}
 _ = psm.Publish(p2p.TopicBroadcast, msg)
 ```
 
-2) Tạo và subscribe topic phiên
+2) Subscribe to a session topic and publish there:
 
-```go
-sessionID := "session-abc"
+```
+# Pseudo-code (illustrative only)
+sessionID := "session-1"
 psm.SubscribeSession(sessionID)
 psm.RegisterHandler("session_msg", handler)
 _ = psm.PublishToSession(sessionID, msg)
@@ -212,30 +220,29 @@ _ = psm.PublishToSession(sessionID, msg)
 
 ---
 
-## Gợi ý cải tiến
+## Suggested improvements
 
-- Backpressure/Retry: thay vì drop message khi `incomingChan` đầy, có thể dùng strategy: retry có backoff ngắn, hoặc dùng bounded worker pool để xử lý message ngay trong `readLoop`.
-- Handler async: gọi handler trong goroutine có control concurrency (worker pool) để tránh block `readLoop`.
-- Metrics: thêm counters cho messages received/dropped/handled, latency của handlers, số peers per topic.
-- Configurable heartbeat interval: cho phép cấu hình qua `PubSubConfig` (hiện `heartbeatLoop` cứng 30s).
-- Topic discovery: thêm API để enumerate dynamic session topics đang active.
-- Rate limiting: để tránh message flood, có thể thêm rate limiter per-peer hoặc per-topic.
+- Backpressure & retry: instead of dropping messages when `incomingChan` is full, implement a bounded worker queue with retry/backoff or a short blocking send with timeout.
+- Async handlers: run handlers inside a controlled worker pool to avoid blocking `readLoop`.
+- Metrics: add counters for `messages_received`, `messages_dropped`, `handlers_errors`, and `peers_per_topic`.
+- Configurable heartbeat interval via `PubSubConfig`.
+- Topic discovery API: enumerate active dynamic session topics so monitoring can display active sessions.
+- Rate-limiting: implement per-peer or per-topic rate limits to reduce impact of peers that flood messages.
 
 ---
 
 ## Troubleshooting
 
-- Không nhận message dù có peer gửi:
-  - Kiểm tra node có join cùng topic không (Subscribe). 
-  - Kiểm tra rằng publisher không gửi `To` khác với `psm.nodeID` (nếu sử dụng unicast via topic).
-  - Bật log debug để xem liệu message có bị skip vì `ReceivedFrom == host.ID()`.
+- Not receiving messages even though peer published:
+  - Ensure the node is subscribed to the correct topic.
+  - If messages are targeted (`To` field) confirm the `To` matches this node's `nodeID`.
+  - Check logs for skipped self-messages or for JSON unmarshal errors.
 
-- Message bị drop (log "Incoming message channel full"):
-  - Tăng kích thước buffer `incomingChan` hoặc cải tiến consumer để xử lý nhanh hơn.
-  - Xem metrics nếu có để xác định throughput.
+- Messages are dropped (log shows "Incoming message channel full"):
+  - Increase `incomingChan` buffer or speed up the consumer.
+  - Implement backpressure or a worker pool.
 
-- Publish lỗi:
-  - Kiểm tra lỗi trả về từ `Publish` (topic tồn tại, kết nối libp2p, v.v.).
+- Publish errors:
+  - Verify `Publish` returned an error and inspect logs (network issues, topic creation issues).
 
 ---
-

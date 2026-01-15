@@ -1,334 +1,341 @@
-# Tài liệu: keygen.go
+# Document: keygen.go
 
-Tài liệu này giải thích cấu trúc, luồng và các channel được sử dụng trong `internal/tss/keygen.go` (Key generation session manager). Nội dung bằng tiếng Việt, tập trung vào cách hoạt động, các channel, producers/consumers và những lưu ý khi triển khai.
+This document explains the structure, flows, and channels used in `internal/tss/keygen.go` (Key generation session manager). The content is an English translation of the original Vietnamese document and focuses on how the manager and sessions work, the channels used, producers/consumers, and implementation caveats.
 
-## Mục lục
-- Tổng quan
-- Các struct chính
-- Luồng hoạt động (lifecycle)
-- Danh sách channel và mô tả (thống kê)
-- Xử lý tin nhắn (send/receive)
-- Đồng bộ hoá, lỗi và edge cases
-- Gợi ý cải tiến
-- Mô tả các hàm quan trọng
+## Table of Contents
+- Overview
+- Main structs
+- Lifecycle (flows)
+- Channel list and descriptions
+- Message send/receive handling
+- Synchronization, errors and edge cases
+- Improvement suggestions
+- Important functions
 
-## Tổng quan
-`keygen.go` quản lý các phiên tạo khóa TSS (threshold ECDSA key generation) thông qua hai thực thể chính:
-- `KeygenManager`: quản lý nhiều phiên, lưu repository, khởi tạo session và cung cấp API (Prepare/Start/Join/List/etc.).
-- `KeygenSession`: đại diện cho một phiên tạo khoá, chứa thông tin party, tham số TSS, kênh liên lạc nội bộ, xử lý tin nhắn P2P và vòng đời TSS.
+## Overview
 
-File tích hợp thư viện `github.com/bnb-chain/tss-lib` (tss, keygen) và cơ chế P2P nội bộ (p2p.MessageManager / SessionMessageHandler).
+`keygen.go` manages TSS (threshold ECDSA) key generation sessions through two primary entities:
+- `KeygenManager`: manages multiple sessions, owns repositories, initializes sessions and provides APIs (Prepare/Start/Join/List/etc.).
+- `KeygenSession`: represents a single key generation session containing party information, TSS parameters, internal channels, P2P message handling and the session lifecycle.
 
-## Các struct chính
+The file integrates the `github.com/bnb-chain/tss-lib` library (tss, keygen) and the project's internal P2P layer (`p2p.MessageManager` / `SessionMessageHandler`).
+
+## Main structs
+
 - KeygenSession
-  - Thông tin phiến: ID, WalletID, WalletName, Threshold, TotalParts, NodeIDs, LocalNodeID
+  - Session metadata: ID, WalletID, WalletName, Threshold, TotalParts, NodeIDs, LocalNodeID
   - TSS fields: `partyIDs`, `ourPartyID`, `params`, `party` (tss.Party)
-  - Channel: `outChan`, `endChan`, `errChan`, `startChan`
+  - Channels: `outChan`, `endChan`, `errChan`, `startChan`
   - Message handler / manager: `msgHandler`, `msgManager`
-  - Context/timeout, trạng thái (status, result, error) và mutex `mu` để bảo vệ các trường trạng thái
-  - Repositories: keyShareRepo, sessionRepo, walletRepo
+  - Context/timeout, state fields (`status`, `result`, `error`) and a mutex `mu` protecting state
+  - Repositories: `keyShareRepo`, `sessionRepo`, `walletRepo`
   - Logger `log`
 
 - KeygenManager
-  - msgManager, repos và nodeID cục bộ
-  - map session (sessions) với mutex `sessionMu`
-  - timeout mặc định và logger
+  - `msgManager`, repositories and the local node ID
+  - `sessions` map with mutex `sessionMu`
+  - Default timeout and `log`
 
-## Luồng hoạt động (lifecycle)
-1. Gọi `PrepareKeygen` trong `KeygenManager`:
-   - Kiểm tra tham số, tạo session ID (nếu chưa có), tạo `KeygenSession` và các tham số TSS.
-   - Tạo `msgHandler := km.msgManager.CreateSession(sessionID, "keygen")` để nhận/gửi tin nhắn P2P cho phiên.
-   - Lưu `SessionState` vào session repo.
-   - Ghi session vào `km.sessions` và chạy `go session.run()` (khởi động vòng chờ sự kiện nhưng chưa bắt đầu TSS protocol).
+## Lifecycle (flows)
 
-2. Các node có thể gọi `Start()` trên `KeygenSession` khi tất cả node đã ready. `Start()` gửi tín hiệu vào `startChan`.
+1. Call `PrepareKeygen` on `KeygenManager`:
+   - Validate input parameters and create a session ID (if not provided).
+   - Construct a `KeygenSession` and TSS parameters.
+   - Create `msgHandler := km.msgManager.CreateSession(sessionID, "keygen")` to receive/send P2P messages for the session.
+   - Persist a `SessionState` via `sessionRepo`.
+   - Register the session in `km.sessions` and run `go session.run()` (this starts the session's event loop but does not begin the TSS protocol yet).
 
-3. Trong `run()`:
-   - Tạo context với timeout (từ s.ctx và s.timeout).
-   - Chờ `startChan`, `ctx.Done()` (timeout), hoặc `s.msgHandler.Done` (session closed) trước khi bắt đầu.
-   - Khi nhận tín hiệu bắt đầu: set status = "running"; tạo `party` bằng `keygen.NewLocalParty(s.params, s.outChan, s.endChan)`; gọi `party.Start()` trong goroutine và tiếp tục vòng chọn (select):
-     - `outChan`: message TSS được emit bởi thư viện -> gọi `sendMessage` để serialize và gửi qua `msgManager`.
-     - `s.msgHandler.MsgChan`: nhận message P2P -> `handleMessage` giải mã và gọi `party.Update(...)`.
-     - `s.endChan`: khi TSS hoàn tất thành công -> `handleSuccess` (lưu keyshare, lưu wallet, cập nhật session status).
-     - `s.errChan`: khi có lỗi nội bộ -> `handleError`.
-     - `ctx.Done()` hoặc `s.msgHandler.Done` -> lỗi/timeouts -> `handleError`.
+2. Nodes call `Start()` on `KeygenSession` when all parties are ready; `Start()` signals by writing into `startChan`.
 
-## Danh sách channel (thống kê) và vai trò
-Dưới đây liệt kê các channel được khai báo trong `KeygenSession` và các channel liên quan từ `msgHandler`.
+3. In `run()`:
+   - Create a context with timeout (based on session ctx and s.timeout).
+   - Wait for one of: `startChan`, `ctx.Done()` (timeout), or `s.msgHandler.Done` (session closed) before starting.
+   - When start signal is received: set `status = "running"`; create the TSS `party` with `keygen.NewLocalParty(s.params, s.outChan, s.endChan)`; call `party.Start()` in a goroutine and enter a select loop that handles:
+     - `outChan`: TSS emits messages -> `sendMessage` serializes and forwards via `msgManager`.
+     - `s.msgHandler.MsgChan`: incoming P2P messages -> `handleMessage` to deserialize and call `party.Update(...)`.
+     - `s.endChan`: TSS completed successfully -> `handleSuccess` to persist keyshare and wallet info.
+     - `s.errChan`: internal errors -> `handleError`.
+     - `ctx.Done()` or `s.msgHandler.Done`: timeout or session closed -> treat as error and call `handleError`.
+
+## Channel list and roles
+
+Below are channels declared in `KeygenSession` and channels provided by `msgHandler`.
 
 - `outChan chan tss.Message` — buffer: 100
-  - Producer(s): TSS local party (thư viện `tss-lib`) khi muốn gửi message ra network.
-  - Consumer(s): goroutine `s.run()` (case `case msg := <-s.outChan`), sau đó `sendMessage` để forward ra P2P.
-  - Mục đích: kênh luồng ra của thư viện TSS; cho phép party xuất ra các message cần gửi tới các party khác. Buffer để tránh block trực tiếp thư viện TSS.
+  - Producers: local TSS party (tss-lib) when it wants to send a protocol message to peers.
+  - Consumers: the `s.run()` goroutine (case `case msg := <-s.outChan`) which calls `sendMessage` to forward onto the P2P layer.
+  - Purpose: TSS library's outbound stream; buffered to avoid blocking the TSS library when many messages are emitted quickly.
 
 - `endChan chan *keygen.LocalPartySaveData` — buffer: 1
-  - Producer(s): TSS local party (khi quá trình keygen hoàn thành và trả về LocalPartySaveData).
-  - Consumer(s): goroutine `s.run()` (case `case result := <-s.endChan`).
-  - Mục đích: nhận kết quả cuối cùng (key share data) sau khi protocol keygen hoàn tất.
+  - Producers: local TSS party when the keygen protocol completes and returns `LocalPartySaveData`.
+  - Consumers: the `s.run()` goroutine (case `case result := <-s.endChan`).
+  - Purpose: deliver the final result (key share data) after protocol completion.
 
 - `errChan chan error` — buffer: 1
-  - Producer(s): goroutine khởi chạy `party.Start()` (nếu lỗi xảy ra khi Start gọi) hoặc các phần khác có thể push lỗi nội bộ.
-  - Consumer(s): goroutine `s.run()` (case `case err := <-s.errChan`).
-  - Mục đích: truyền lỗi bất ngờ từ thư viện/process TSS đến vòng điều khiển session để xử lý chung (logging, cập nhật trạng thái, persist error).
+  - Producers: the goroutine that runs `party.Start()` (if Start returns error) or other internal parts pushing unexpected errors.
+  - Consumers: the `s.run()` goroutine (case `case err := <-s.errChan`).
+  - Purpose: communicate unexpected library or session errors to the session control loop for centralized handling.
 
 - `startChan chan struct{}` — buffer: 1
-  - Producer(s): bất kỳ ai gọi `s.Start()` (KeygenManager hoặc API).
-  - Consumer(s): `s.run()` chờ để bắt đầu protocol.
-  - Mục đích: tín hiệu 1-lần để bắt đầu TSS protocol; buffer size 1 để `Start()` không block nếu `run()` chưa chờ.
+  - Producers: any caller that invokes `s.Start()` (KeygenManager or API handlers).
+  - Consumers: `s.run()` waiting to begin the protocol.
+  - Purpose: one-shot signal to start the TSS protocol; buffer size 1 ensures `Start()` doesn't block if `run()` hasn't yet selected.
 
-- `s.msgHandler.MsgChan` (từ `p2p.SessionMessageHandler`) — (kích thước do p2p implementation)
-  - Producer(s): P2P layer (khi nhận message mạng cho session này).
-  - Consumer(s): goroutine `s.run()` (case `case p2pMsg := <-s.msgHandler.MsgChan`).
-  - Mục đích: channel nhận tất cả P2P messages (dưới dạng `types.P2PMessage`) cho session. Dữ liệu chứa wrapper JSON -> giải unwrap -> thành tss.Message -> feed vào `party.Update`.
+- `s.msgHandler.MsgChan` (from `p2p.SessionMessageHandler`) — size determined by p2p implementation
+  - Producers: P2P layer when network messages for this session arrive.
+  - Consumers: `s.run()` (case `case p2pMsg := <-s.msgHandler.MsgChan`).
+  - Purpose: receive P2P messages (`types.P2PMessage`) for the session. Messages contain a JSON wrapper -> unwrap -> produce tss.Message -> feed into `party.Update`.
 
-- `s.msgHandler.Done` (từ `p2p.SessionMessageHandler`) — (chan struct{} hoặc tương tự)
-  - Producer(s): p2p layer khi đóng/lỗi session.
-  - Consumer(s): `s.run()` để nhận thông báo đóng session và làm cleanup / báo lỗi.
-  - Mục đích: báo rằng session đã bị đóng từ phía P2P (ví dụ node offline, connection error, cleanup) và cần dừng phiên TSS.
+- `s.msgHandler.Done` (from `p2p.SessionMessageHandler`) — channel struct{}
+  - Producers: p2p layer when the session is closed (e.g. node offline or connection errors).
+  - Consumers: `s.run()` to detect session closure and perform cleanup or error reporting.
+  - Purpose: indicate that the P2P session has been closed and the TSS session should stop.
 
-Ghi chú về buffer sizes:
-- `outChan` có buffer 100 để giảm khả năng block cho thư viện TSS; đây là thiết kế để thư viện không bị chặn khi gửi nhiều message nhanh.
-- `endChan` và `errChan` buffer 1 để tránh tình huống deadlock nếu producer gửi trước khi consumer đã sẵn sàng.
-- `startChan` buffer 1 để Start() không block nếu run chưa đọc.
+Notes about buffer sizes:
+- `outChan` uses a buffer of 100 to reduce blocking probability for the TSS library when many messages are emitted rapidly.
+- `endChan` and `errChan` use buffer 1 to avoid deadlock if the producer completes before the main loop is ready to receive.
+- `startChan` uses buffer 1 so `Start()` is non-blocking when called before `run()` selects.
 
-## Xử lý tin nhắn (send/receive)
-- Gửi (sendMessage):
-  1. `SerializeMessage(msg)` -> wrapper (loại tự định nghĩa trong code).
-  2. JSON marshal wrapper.
-  3. Nếu `msg.IsBroadcast()` thì gọi `msgManager.BroadcastToParties(sessionID, NodeIDs, data, 0)`.
-  4. Nếu là point-to-point, lấy `dest := msg.GetTo()` và gọi `msgManager.SendToParty(sessionID, dest[0].Id, data, 0)`.
+## Message handling (send / receive)
 
-- Nhận (handleMessage):
-  1. JSON unmarshal vào `MessageWrapper`.
-  2. `DeserializeMessage(&wrapper, s.partyIDs)` để chuyển thành `tss.Message`.
-  3. Gọi `s.party.Update(tssMsg)` để feed message vào state machine TSS.
-  4. Lưu ý: `tss.Update` có thể trả về error với nil cause (ví dụ duplicate message) — code hiện tại coi điều này là non-fatal: chỉ báo lỗi nếu `Cause() != nil`.
+- Sending (`sendMessage`):
+  1. `SerializeMessage(msg)` -> create a `MessageWrapper` (defined in the helpers section).
+  2. JSON marshal the wrapper.
+  3. If `msg.IsBroadcast()` then call `msgManager.BroadcastToParties(sessionID, NodeIDs, data, 0)`.
+  4. If the message is point-to-point, get `dest := msg.GetTo()` and call `msgManager.SendToParty(sessionID, dest[0].Id, data, 0)`.
 
-## Đồng bộ hóa, trạng thái và lỗi
-- `s.mu sync.RWMutex` bảo vệ các trường trạng thái: `status`, `result`, `error`.
-- `km.sessionMu sync.RWMutex` bảo vệ bản đồ `km.sessions`.
-- Trạng thái session được persist tại PrepareKeygen và cập nhật khi complete/fail (`sessionRepo.UpdateSessionStatus`, `UpdateSessionError`).
-- Timeout/ctx: `run()` tạo `ctx, cancel := context.WithTimeout(s.ctx, s.timeout)` để dừng phiên nếu quá thời gian cho phép.
-- Xử lý lỗi TSS:
-  - `party.Start()` được chạy trong goroutine; nếu `Start()` trả lỗi thì `s.errChan <- err.Cause()` (thực tế: code hiện tại kiểm tra `if err := s.party.Start(); err != nil { s.errChan <- err.Cause() }`).
-  - `handleError` set status = "failed" và update vào sessionRepo.
+- Receiving (`handleMessage`):
+  1. JSON unmarshal into `MessageWrapper`.
+  2. `DeserializeMessage(&wrapper, s.partyIDs)` to obtain a `tss.Message`/`tss.ParsedMessage`.
+  3. Call `s.party.Update(tssMsg)` to feed the message into the TSS state machine.
+  4. Note: `tss.Update` may return an error with nil `Cause()` (for duplicate messages); current code treats these as non-fatal and only reports errors when `Cause() != nil`.
 
-## Edge cases & lưu ý an toàn
-- Start tín hiệu có thể được gọi nhiều lần nhưng `Start()` sử dụng select với default để tránh block double-send vào `startChan`.
-- Nếu session bị cleanup (`CleanupSession`) thì `km.msgManager.CloseSession(sessionID)`; code đóng `session.outChan` rồi xóa session khỏi map. Tuy nhiên:
-  - Cần chú ý: nếu `outChan` bị đóng trong khi `party` vẫn ghi vào nó thì có thể gây panic. Đảm bảo shutdown party trước khi đóng outChan (hiện code đóng outChan trực tiếp trong `CleanupSession`).
-  - Tốt hơn nên có cơ chế shutdown phối hợp: yêu cầu party thoát trước (ví dụ send cancel qua context) rồi mới đóng channels.
-- Ghi nhận lỗi từ `tss.Update`: thư viện có thể trả lỗi "không có cause" cho message trùng lặp — hiện code xử lý hợp lý bằng cách log ở mức Debug và không fail.
+## Synchronization, state and errors
 
-## Gợi ý cải tiến (tùy chọn)
-- Thay vì đóng `outChan` trực tiếp trong `CleanupSession`, gọi một phương thức shutdown lên party (nếu có) hoặc huỷ context session trước, đợi party kết thúc rồi mới đóng channel.
-- Bổ sung unit tests mô phỏng lifecycle: Prepare -> Start -> nhận kết quả từ fake tss party, test lưu keyshare + wallet + cập nhật session.
-- Xác minh rằng cast `keygen.NewLocalParty(...).(*keygen.LocalParty)` không gây panic khi thư viện thay đổi — có thể giữ kiểu `tss.Party` và chỉ gọi Start/Update/Stop trên interface.
-- Tăng logging cho các trường hợp timeout và lỗi mạng để dễ chẩn đoán.
+- `s.mu sync.RWMutex` protects state fields (`status`, `result`, `error`).
+- `km.sessionMu sync.RWMutex` protects the `km.sessions` map.
+- Session state is persisted during `PrepareKeygen` and updated on completion/failure (`sessionRepo.UpdateSessionStatus`, `UpdateSessionError`).
+- Timeout and context: `run()` creates `ctx, cancel := context.WithTimeout(s.ctx, s.timeout)` to stop the session if it exceeds the allowed time.
+- TSS error handling:
+  - `party.Start()` runs in a goroutine; if `Start()` returns an error the code pushes `s.errChan <- err.Cause()` (current code checks `if err := s.party.Start(); err != nil { s.errChan <- err.Cause() }`).
+  - `handleError` sets `status = "failed"` and updates the session repository with the error.
 
-## Mô tả các hàm quan trọng
+## Edge cases & safety notes
 
-Phần này liệt kê các hàm/ phương thức chính trong `internal/tss/keygen.go`, mô tả ngắn gọn về mục đích, tham số (inputs), giá trị trả về (outputs), các side-effect chính và các lỗi thường gặp.
+- `Start()` may be called multiple times; it uses a non-blocking select to avoid double-send into `startChan`.
+- When cleaning up a session (`CleanupSession`) the code calls `km.msgManager.CloseSession(sessionID)` and closes `session.outChan` then removes the session from `km.sessions`.
+  - Risk: closing `outChan` while the party might still write to it can cause a panic. Ensure the party has stopped before closing `outChan`.
+  - A coordinated shutdown sequence is recommended: cancel the session context, wait for party to exit, then close channels.
+- Handling `tss.Update` errors: the library may return errors without a `Cause()` for duplicate messages — current code logs these at debug level and does not treat them as fatal.
+
+## Improvement suggestions (optional)
+
+- Instead of closing `outChan` directly in `CleanupSession`, call a shutdown method on the party (if available) or cancel the session context first, wait for the party to finish, and then close channels.
+- Add unit tests simulating the lifecycle: Prepare -> Start -> receive a result from a fake tss party; verify saving keyshare, wallet creation and session status updates.
+- Avoid casting `keygen.NewLocalParty(...).(*keygen.LocalParty)` directly (which might panic if the library changes); keep the typed interface `tss.Party` and call `Start/Update/Stop` on that interface.
+- Increase logging for timeouts and network errors for better debugging and observability.
+
+## Important functions
+
+This section lists the primary functions/methods in `internal/tss/keygen.go`, describing purpose, inputs, outputs, side-effects and common errors.
 
 - `NewKeygenManager(msgManager *p2p.MessageManager, keyShareRepo *storage.KeyShareRepository, sessionRepo *storage.SessionRepository, walletRepo *storage.WalletRepository, localNodeID string, timeout time.Duration) *KeygenManager`
-  - Mục đích: Khởi tạo và cấu hình một `KeygenManager` mới.
-  - Inputs: các repository và `msgManager` để quản lý P2P, id của node cục bộ, timeout mặc định cho các session.
-  - Outputs: con trỏ tới `KeygenManager` đã khởi tạo.
-  - Side effects: không có side-effect ngoài việc tạo struct và ghi logger.
-  - Lỗi: không trả lỗi; các tham số nil có thể dẫn đến lỗi tại runtime khi dùng manager.
+  - Purpose: Initialize and configure a new `KeygenManager`.
+  - Inputs: repositories and a `msgManager` for P2P, local node id, default timeout for sessions.
+  - Outputs: pointer to the initialized `KeygenManager`.
+  - Side-effects: none beyond creating the struct and logger. Passing nil dependencies will cause runtime errors when methods are used.
 
 - `(km *KeygenManager) StartKeygen(ctx context.Context, req *types.KeygenRequest) (*KeygenSession, error)`
-  - Mục đích: Tiện ích kết hợp `PrepareKeygen` rồi `Start` — chuẩn bị session và ngay lập tức gửi tín hiệu bắt đầu.
-  - Inputs: context (để huỷ/timeout) và `KeygenRequest` (chứa party IDs, threshold, wallet info...)
-  - Outputs: session đã chuẩn bị và khởi chạy TSS (nếu thành công) hoặc lỗi.
-  - Side effects: tạo session lưu vào repository, mở handler P2P, khởi chạy goroutine `session.run()` và gửi tín hiệu bắt đầu.
-  - Lỗi: Các lỗi từ `PrepareKeygen` (tham số không hợp lệ, local node không trong party, lưu session thất bại, v.v.).
+  - Purpose: Convenience method that calls `PrepareKeygen` and then immediately `Start` — preparing the session and sending the start signal.
+  - Inputs: `ctx` (for cancellation/timeouts) and `KeygenRequest` (contains party IDs, threshold, wallet info).
+  - Outputs: the prepared session or an error.
+  - Side-effects: creates session, persists state, opens P2P handler, starts `session.run()` goroutine and sends the start signal.
+  - Errors: errors from `PrepareKeygen` (invalid params, local node not in party, repo failures, etc.).
 
 - `(km *KeygenManager) PrepareKeygen(ctx context.Context, req *types.KeygenRequest) (*KeygenSession, error)`
-  - Mục đích: Tạo/đăng ký một `KeygenSession` nhưng chưa chạy TSS protocol (chỉ khởi chạy vòng xử lý tin nhắn và chờ `Start`).
-  - Inputs: context và `KeygenRequest` (có thể chứa `SessionID` để join một session tồn tại).
-  - Outputs: con trỏ `KeygenSession` hoặc lỗi.
-  - Side effects:
-    - Kiểm tra và tạo session ID (nếu cần).
-    - Tạo `KeygenSession` với các channel (`outChan`, `endChan`, `errChan`, `startChan`).
-    - Tạo `partyIDs`, `ourPartyID`, `params` cho TSS.
-    - Tạo `msgHandler` (P2P) và lưu `SessionState` vào sessionRepo.
-    - Đăng ký session vào `km.sessions` và khởi chạy `go session.run()`.
-  - Lỗi: tham số không hợp lệ (threshold < 2, total < threshold, số party IDs không khớp), local node không nằm trong danh sách, lỗi khi tạo params, lỗi khi lưu session vào repo.
+  - Purpose: Create/register a `KeygenSession` but do not run the TSS protocol yet (starts the message/event loop and waits for `Start`).
+  - Inputs: `ctx` and `KeygenRequest` (may include `SessionID` to join an existing session).
+  - Outputs: `*KeygenSession` or error.
+  - Side-effects:
+    - Validate and create `sessionID` if needed.
+    - Create session with `outChan`, `endChan`, `errChan`, `startChan`.
+    - Create `partyIDs`, `ourPartyID`, `params` for TSS.
+    - Create P2P `msgHandler` and persist `SessionState` via `sessionRepo`.
+    - Register the session in `km.sessions` and start `go session.run()`.
+  - Errors: invalid inputs (threshold < 2, total < threshold, mismatched party count), local node not in party list, parameter generation failures, repository persistence errors.
 
 - `(km *KeygenManager) JoinKeygen(ctx context.Context, sessionID string, req *types.KeygenRequest) (*KeygenSession, error)`
-  - Mục đích: Tham gia vào session tồn tại bằng `sessionID` (tương thích API cũ).
-  - Inputs: context, sessionID, request (chứa wallet + party info).
-  - Outputs: session hoặc lỗi (delegate tới `PrepareKeygen`).
-  - Side effects: tương tự `PrepareKeygen`.
+  - Purpose: Join an existing session by `sessionID` (compatibility API).
+  - Inputs: `ctx`, `sessionID`, `req` (contains wallet & party info).
+  - Outputs: session or error (delegates to `PrepareKeygen`).
+  - Side-effects: same as `PrepareKeygen`.
 
 - `(km *KeygenManager) GetSession(sessionID string) (*KeygenSession, bool)`
-  - Mục đích: Lấy session đã đăng ký trong bộ nhớ của manager (không truy vấn repo).
-  - Inputs: sessionID
-  - Outputs: (session, true) nếu tồn tại, (nil, false) nếu không.
-  - Side effects: không có.
+  - Purpose: Retrieve an in-memory session registered within the manager (does not query the repo).
+  - Inputs: `sessionID`.
+  - Outputs: `(session, true)` if found, `(nil, false)` otherwise.
+  - Side-effects: none.
 
 - `(km *KeygenManager) GetSessionState(sessionID string) (*types.SessionState, error)`
-  - Mục đích: Lấy trạng thái phiên đã lưu từ `sessionRepo`.
-  - Inputs: sessionID
-  - Outputs: `SessionState` hoặc lỗi.
-  - Side effects: truy vấn storage; lỗi nếu `sessionRepo` nil.
+  - Purpose: Retrieve the stored session state from `sessionRepo`.
+  - Inputs: `sessionID`.
+  - Outputs: `SessionState` or error.
+  - Side-effects: queries storage; error if `sessionRepo` is nil.
 
 - `(km *KeygenManager) ListSessions() ([]*types.SessionState, error)`
-  - Mục đích: Liệt kê các session active (pending/running) từ `sessionRepo`.
-  - Inputs: none
-  - Outputs: danh sách `SessionState` hoặc lỗi nếu repo nil.
+  - Purpose: List active sessions (pending/running) from `sessionRepo`.
+  - Inputs: none.
+  - Outputs: list of `SessionState` or error if repo is nil.
 
 - `(km *KeygenManager) CleanupSession(sessionID string)`
-  - Mục đích: Đóng session trong bộ nhớ manager và giải phóng resource liên quan.
-  - Inputs: sessionID
-  - Outputs: none
-  - Side effects:
-    - Gọi `km.msgManager.CloseSession(sessionID)` để đóng handler P2P.
-    - Đóng `session.outChan` và xóa session khỏi `km.sessions`.
-  - Lưu ý rủi ro: đóng `outChan` khi party vẫn có thể ghi vào đó có thể gây panic; nên sử dụng shutdown phối hợp (xem phần gợi ý cải tiến).
+  - Purpose: Close an in-memory session and release resources.
+  - Inputs: `sessionID`.
+  - Outputs: none.
+  - Side-effects:
+    - Call `km.msgManager.CloseSession(sessionID)` to close the P2P handler.
+    - Close `session.outChan` and remove the session from `km.sessions`.
+  - Caution: closing `outChan` while `party` might still be writing to it can cause a panic; prefer coordinated shutdown (cancel context, wait for party to exit, then close channels).
 
 - `(s *KeygenSession) Start()`
-  - Mục đích: Gửi tín hiệu 1-lần để `run()` bắt đầu TSS protocol.
-  - Inputs: none
-  - Outputs: none
-  - Side effects: gửi `struct{}{}` vào `s.startChan` (non-blocking). Nếu đã gửi trước đó, sẽ không block.
+  - Purpose: Send a one-shot signal for `run()` to start the TSS protocol.
+  - Inputs: none.
+  - Outputs: none.
+  - Side-effects: sends `struct{}{}` into `s.startChan` (non-blocking); if already sent, it will not block.
 
 - `(s *KeygenSession) run()`
-  - Mục đích: Vòng điều khiển chính của session — chờ start, khởi tạo TSS party, gửi/nhận message, xử lý kết quả hoặc lỗi.
-  - Inputs: sử dụng `s.ctx`, `s.timeout`, `s.msgHandler` và các channel nội bộ.
-  - Outputs: không trả về giá trị; cập nhật trạng thái session (`s.status`, `s.result`, `s.error`) và gọi repository để persist.
-  - Side effects:
-    - Tạo `ctx` với timeout, chờ `startChan`/timeout/`msgHandler.Done` trước khi bắt đầu.
-    - Gọi `keygen.NewLocalParty` để tạo `party` và `party.Start()` trong goroutine.
-    - Xử lý message từ `outChan` (gọi `sendMessage`), từ `msgHandler.MsgChan` (gọi `handleMessage`), từ `endChan` (gọi `handleSuccess`) và `errChan` (gọi `handleError`).
-  - Lỗi: timeout, session closed, lỗi TSS (được gửi qua `errChan`).
+  - Purpose: Main control loop for the session — wait for start, create TSS party, send/receive messages, handle success or error.
+  - Inputs: uses `s.ctx`, `s.timeout`, `s.msgHandler` and internal channels.
+  - Outputs: none; updates session state (`s.status`, `s.result`, `s.error`) and persists to repository.
+  - Side-effects:
+    - Create a `ctx` with timeout, wait on `startChan`/timeout/`msgHandler.Done` before starting.
+    - Call `keygen.NewLocalParty` to create `party` and run `party.Start()` in a goroutine.
+    - Handle messages from `outChan` (`sendMessage`), `msgHandler.MsgChan` (`handleMessage`), `endChan` (`handleSuccess`) and `errChan` (`handleError`).
+  - Errors: timeout, session closed, TSS errors delivered via `errChan`.
 
 - `(s *KeygenSession) sendMessage(msg tss.Message) error`
-  - Mục đích: Serialize một `tss.Message` và gửi qua `s.msgManager` (broadcast hoặc point-to-point).
-  - Inputs: `tss.Message`
-  - Outputs: error nếu marshal/serialize hoặc gửi P2P thất bại.
-  - Side effects: gọi `SerializeMessage`, `json.Marshal`, và `s.msgManager.BroadcastToParties` hoặc `s.msgManager.SendToParty`.
+  - Purpose: Serialize a `tss.Message` and send via `s.msgManager` (broadcast or point-to-point).
+  - Inputs: `tss.Message`.
+  - Outputs: error if marshal/serialize or P2P send fails.
+  - Side-effects: calls `SerializeMessage`, `json.Marshal`, and `s.msgManager.BroadcastToParties` or `s.msgManager.SendToParty`.
 
 - `(s *KeygenSession) handleMessage(p2pMsg *types.P2PMessage) error`
-  - Mục đích: Giải tuần tự hoá dữ liệu nhận từ mạng, chuyển thành `tss.Message` và cập nhật party (`s.party.Update`).
-  - Inputs: `*types.P2PMessage` chứa trường Data (JSON wrapper).
-  - Outputs: error nếu unmarshal/deserialization hoặc `party.Update` trả lỗi có cause.
-  - Side effects: có thể log, không ghi persist; `party.Update` thay đổi trạng thái nội bộ của party.
-  - Lưu ý: `tss.Update` có thể trả lỗi mà `Cause()` là nil cho các thông điệp trùng lặp — ở đây coi đó là non-fatal và chỉ log debug.
+  - Purpose: Deserialize network data into a `tss.Message` and call `s.party.Update`.
+  - Inputs: `*types.P2PMessage` that contains Data (JSON wrapper).
+  - Outputs: error if unmarshal/deserialization fails or if `party.Update` returns an error with cause.
+  - Side-effects: may log; `party.Update` changes the party's internal state.
+  - Note: `tss.Update` may return errors with nil `Cause()` for duplicate messages; current code treats those as non-fatal (logs at debug level).
 
 - `(s *KeygenSession) handleSuccess(result *keygen.LocalPartySaveData)`
-  - Mục đích: Xử lý khi TSS hoàn tất thành công — recover public key, lưu key share, tạo/ lưu wallet info và cập nhật trạng thái session.
-  - Inputs: `*keygen.LocalPartySaveData` (kết quả từ library tss)
-  - Outputs: none
-  - Side effects:
-    - Gọi `RecoverPublicKey` để lấy public key và address.
-    - Gọi `s.keyShareRepo.SaveKeyShare` để lưu phân mảnh khóa.
-    - Tạo `types.WalletInfo` và gọi `s.walletRepo.SaveWallet` nếu `walletRepo` != nil.
-    - Gọi `s.sessionRepo.UpdateSessionStatus` để đánh dấu `completed`.
-  - Lỗi: lỗi khi recover public key, lưu keyshare hoặc lưu wallet sẽ được log; mặc định hàm không trả lỗi lên caller.
+  - Purpose: Handle successful completion — recover public key, persist key share, create and save wallet info, and update session state.
+  - Inputs: `*keygen.LocalPartySaveData` (result from tss-lib).
+  - Outputs: none.
+  - Side-effects:
+    - Call `RecoverPublicKey` to obtain the public key and address.
+    - Call `s.keyShareRepo.SaveKeyShare` to persist the local share.
+    - Create `types.WalletInfo` and call `s.walletRepo.SaveWallet` if `walletRepo` != nil.
+    - Call `s.sessionRepo.UpdateSessionStatus` to mark as `completed`.
+  - Errors: errors during public key recovery, keyshare save or wallet save will be logged; the function does not return errors to the caller by default.
 
 - `(s *KeygenSession) handleError(err error)`
-  - Mục đích: Ghi nhận và persist lỗi khi session thất bại.
-  - Inputs: `error`
-  - Outputs: none
-  - Side effects:
-    - Cập nhật `s.status = "failed"` và `s.error = err`.
-    - Log lỗi và gọi `s.sessionRepo.UpdateSessionError` để persist error.
+  - Purpose: Record and persist an error when the session fails.
+  - Inputs: `error`.
+  - Outputs: none.
+  - Side-effects:
+    - Set `s.status = "failed"` and `s.error = err`.
+    - Log the error and call `s.sessionRepo.UpdateSessionError` to persist the error.
 
 - `(s *KeygenSession) GetStatus() string`
-  - Mục đích: Lấy trạng thái hiện tại (`pending`/`running`/`completed`/`failed`).
-  - Inputs: none
-  - Outputs: string trạng thái
-  - Side effects: không có (chỉ đọc protected bởi mutex)
+  - Purpose: Return the current status (`pending`/`running`/`completed`/`failed`).
+  - Inputs: none.
+  - Outputs: status string (reads protected by mutex).
 
 - `(s *KeygenSession) GetResult() (*keygen.LocalPartySaveData, error)`
-  - Mục đích: Trả kết quả đã lưu nếu session đã hoàn tất thành công.
-  - Inputs: none
-  - Outputs: kết quả `*keygen.LocalPartySaveData` hoặc lỗi nếu chưa hoàn tất hoặc có lỗi.
-  - Side effects: đọc protected bởi mutex.
+  - Purpose: Return the saved result if the session completed successfully.
+  - Inputs: none.
+  - Outputs: `*keygen.LocalPartySaveData` or an error if it hasn't completed or has failed.
+  - Side-effects: read protected by mutex.
 
 - `(s *KeygenSession) WaitForCompletion(timeout time.Duration) (*keygen.LocalPartySaveData, error)`
-  - Mục đích: Polling đơn giản để chờ session hoàn tất trong một khoảng thời gian.
-  - Inputs: timeout để chờ tối đa.
-  - Outputs: kết quả hoặc lỗi (timeout hoặc lỗi nội bộ session).
-  - Side effects: không có; sử dụng ticker 100ms để kiểm tra trạng thái.
+  - Purpose: Simple polling to wait for session completion within a given timeout.
+  - Inputs: timeout to wait.
+  - Outputs: the result or an error (timeout or session error).
+  - Side-effects: none; uses a 100ms ticker to poll the session state.
 
-## Các hàm helper (từ `internal/tss/party.go`)
+## Helper functions (from `internal/tss/party.go`)
 
-Dưới đây là mô tả các hàm tiện ích quan trọng được sử dụng bởi `keygen.go`. Chúng nằm trong `internal/tss/party.go` và giúp tạo party IDs, tham số TSS, xử lý public key và tuần tự hoá message.
+The following helper functions are important utilities used by `keygen.go`. They live in `internal/tss/party.go` and assist in creating party IDs, TSS parameters, public key handling, and message serialization.
 
 - `GeneratePartyID(nodeID string, index int) *tss.PartyID`
-  - Mục đích: Tạo một `tss.PartyID` cho node cụ thể dựa trên `nodeID`.
-  - Inputs: `nodeID` (chuỗi định danh node), `index` (chỉ số dùng nội bộ, hiện không trực tiếp sử dụng trong hàm nhưng giữ dấu chỗ).
+  - Purpose: Create a `tss.PartyID` for a node based on `nodeID`.
+  - Inputs: `nodeID` and an `index` (index is reserved and not currently used but kept for future use).
   - Outputs: `*tss.PartyID`.
-  - Side effects: tạo key bằng Keccak256(nodeID) rồi gọi `tss.NewPartyID`.
-  - Lưu ý: PartyID.Id sẽ bằng `nodeID`, nên việc so sánh party bằng Id dùng nodeID trực tiếp.
+  - Side-effects: generates a key by Keccak256(nodeID) then calls `tss.NewPartyID`.
+  - Note: `PartyID.Id` equals the original `nodeID`, so comparing `PartyID.Id` against nodeID is valid.
 
 - `CreatePartyIDs(nodeIDs []string) tss.SortedPartyIDs`
-  - Mục đích: Chuyển mảng nodeID thành `tss.SortedPartyIDs` (mảng PartyID đã sắp xếp) dùng cho thư viện TSS.
-  - Inputs: danh sách `nodeIDs`.
-  - Outputs: `tss.SortedPartyIDs` (đã sắp xếp theo key nội bộ của PartyID).
-  - Side effects: gọi `GeneratePartyID` cho từng node và `tss.SortPartyIDs` để sắp xếp.
+  - Purpose: Convert an array of nodeIDs into `tss.SortedPartyIDs` (sorted PartyID slice) required by tss-lib.
+  - Inputs: list of `nodeIDs`.
+  - Outputs: `tss.SortedPartyIDs` (sorted according to PartyID internal key).
+  - Side-effects: calls `GeneratePartyID` for each node and `tss.SortPartyIDs`.
 
 - `GetPartyIndex(sortedPartyIDs tss.SortedPartyIDs, nodeID string) int`
-  - Mục đích: Tìm chỉ số (index) của party có `Id == nodeID` trong danh sách đã sắp xếp.
-  - Inputs: danh sách đã sắp xếp và `nodeID`.
-  - Outputs: chỉ số (>=0) nếu tìm thấy hoặc `-1` nếu không tìm thấy.
+  - Purpose: Find the index of the party with `Id == nodeID` in the sorted list.
+  - Inputs: the sorted list and `nodeID`.
+  - Outputs: index (>=0) if found, or `-1` if not found.
 
 - `CreateKeygenParams(partyIDs tss.SortedPartyIDs, partyID *tss.PartyID, threshold, total int) *tss.Parameters`
-  - Mục đích: Tạo `tss.Parameters` cho phiên keygen.
+  - Purpose: Build `tss.Parameters` for key generation.
   - Inputs:
-    - `partyIDs`: danh sách party đã sắp xếp,
-    - `partyID`: PartyID tương ứng với local node,
-    - `threshold`: số node tối thiểu người dùng cung cấp (ví dụ threshold 2 nghĩa là tssThreshold = 1),
-    - `total`: tổng số party.
-  - Outputs: `*tss.Parameters` hoặc `nil` nếu không tìm thấy `ourPartyID`.
-  - Side effects: Gọi `tss.NewPeerContext` và `tss.NewParameters` với `tssThreshold = threshold - 1` (vì `tss-lib` nội bộ dùng t = threshold-1).
-  - Lưu ý: Hàm trả `nil` nếu `ourPartyID` (local) không nằm trong `partyIDs`.
+    - `partyIDs`: the sorted party list,
+    - `partyID`: the local node's PartyID,
+    - `threshold`: user-facing threshold (e.g. threshold=2 means tssThreshold = 1),
+    - `total`: total number of parties.
+  - Outputs: `*tss.Parameters` or `nil` if `ourPartyID` is not found.
+  - Side-effects: calls `tss.NewPeerContext` and `tss.NewParameters` with `tssThreshold = threshold - 1` (tss-lib expects t = threshold-1).
+  - Note: returns `nil` if the local party ID is not contained in `partyIDs`.
 
 - `CreateSigningParams(...)`
-  - Mục đích: Tương tự `CreateKeygenParams` nhưng dành cho signing flow; chuyển ngưỡng người dùng -> ngưỡng TSS bằng cách trừ 1.
+  - Purpose: Similar to `CreateKeygenParams` but for signing flows; it converts the user threshold to tss-lib threshold by subtracting 1.
 
-- `PublicKeyToAddress(pubKey *ecdsa.PublicKey) string` và `PublicKeyToHex(pubKey *ecdsa.PublicKey) string`
-  - Mục đích: Chuyển public key sang địa chỉ Ethereum (hex prefixed) và sang hex chuỗi.
-  - Inputs: public key ECDSA
-  - Outputs: chuỗi address hoặc hex.
+- `PublicKeyToAddress(pubKey *ecdsa.PublicKey) string` and `PublicKeyToHex(pubKey *ecdsa.PublicKey) string`
+  - Purpose: Convert an ECDSA public key to an Ethereum-style address (hex prefixed) and to hex string respectively.
+  - Inputs: ECDSA public key.
+  - Outputs: address or hex string.
 
 - `GetPublicKeyFromLocalData(localData *keygen.LocalPartySaveData) (*ecdsa.PublicKey, error)`
-  - Mục đích: Lấy public key ECDSA từ `LocalPartySaveData` (kết quả keygen của tss-lib).
-  - Inputs: `LocalPartySaveData`
-  - Outputs: `*ecdsa.PublicKey` hoặc lỗi.
-  - Side effects: tạo struct `ecdsa.PublicKey` từ X/Y điểm elliptic curve mà `localData` lưu.
+  - Purpose: Extract an ECDSA public key from `LocalPartySaveData` (result of keygen).
+  - Inputs: `LocalPartySaveData`.
+  - Outputs: `*ecdsa.PublicKey` or an error.
+  - Side-effects: constructs an `ecdsa.PublicKey` from the stored X/Y elliptic curve coordinates.
 
 - `RecoverPublicKey(localData *keygen.LocalPartySaveData) (*ecdsa.PublicKey, string, error)`
-  - Mục đích: Wrapper trên `GetPublicKeyFromLocalData` để trả thêm `address` bằng `PublicKeyToAddress`.
-  - Inputs: `LocalPartySaveData`
+  - Purpose: Wrapper over `GetPublicKeyFromLocalData` that also returns the Ethereum address using `PublicKeyToAddress`.
+  - Inputs: `LocalPartySaveData`.
   - Outputs: `(pubKey, address, error)`.
 
 - `MessageWrapper` struct
   - Fields:
-    - `From string` — nodeID người gửi
-    - `To string` — nodeID người nhận (leave empty nếu broadcast)
-    - `IsBroadcast bool` — true nếu broadcast
-    - `Data []byte` — wire bytes của TSS message (tss.WireBytes())
-    - `Round int` — trường dùng cho metadata (không bắt buộc)
-  - Mục đích: định dạng message để gửi qua P2P layer (JSON marshaling).
+    - `From string` — sender nodeID
+    - `To string` — recipient nodeID (empty if broadcast)
+    - `IsBroadcast bool` — true for broadcast messages
+    - `Data []byte` — wire bytes of the TSS message (`tss.WireBytes()`)
+    - `Round int` — optional metadata field
+  - Purpose: message format for sending over the P2P layer (JSON marshaling).
 
 - `SerializeMessage(msg tss.Message) (*MessageWrapper, error)`
-  - Mục đích: Lấy wire bytes từ `tss.Message` (msg.WireBytes()) và tạo `MessageWrapper`.
+  - Purpose: Get wire bytes from `tss.Message` (msg.WireBytes()) and create a `MessageWrapper`.
   - Inputs: `tss.Message`.
-  - Outputs: `*MessageWrapper` hoặc error nếu `WireBytes()` lỗi.
-  - Side effects: điền `From` bằng `msg.GetFrom().Id` và `To` nếu message point-to-point.
+  - Outputs: `*MessageWrapper` or error if `WireBytes()` fails.
+  - Side-effects: fills `From` using `msg.GetFrom().Id` and `To` for point-to-point messages.
 
 - `DeserializeMessage(wrapper *MessageWrapper, partyIDs tss.SortedPartyIDs) (tss.ParsedMessage, error)`
-  - Mục đích: Từ `MessageWrapper.Data` và `wrapper.From` tìm `fromPartyID` trong `partyIDs` rồi parse wire message bằng `tss.ParseWireMessage`.
+  - Purpose: Use `wrapper.Data` and `wrapper.From` to find the corresponding `fromPartyID` in `partyIDs` and parse the wire message using `tss.ParseWireMessage`.
   - Inputs: `MessageWrapper`, `partyIDs`.
-  - Outputs: `tss.ParsedMessage` hoặc error nếu không tìm được sender hoặc parse thất bại.
+  - Outputs: `tss.ParsedMessage` or an error if the sender is not found or parsing fails.
 
 - `SignatureData` + `GetSignature`
-  - Mục đích: Chuyển đổi từ `common.SignatureData` của `tss-lib` sang struct `SignatureData` chứa R, S, V.
+  - Purpose: Convert `common.SignatureData` from tss-lib into a `SignatureData` struct with R, S, V fields.
 
-Ghi chú chung về các helper:
-- Phần lớn helper tối giản và tập trung vào mapping giữa domain (nodeID) và các đối tượng TSS (PartyID, Parameters, wire bytes).
-- Quan trọng: conversion threshold người dùng -> threshold cho `tss-lib` là `threshold - 1`. Đây là điểm hay bị nhầm lẫn khi thiết kế API: tài liệu và API nên luôn làm rõ quy ước này.
+Notes on helpers:
+- Most helpers are thin mappings between domain concepts (nodeID) and TSS constructs (PartyID, Parameters, wire bytes).
+- Important: user-facing threshold -> tss-lib threshold conversion is `threshold - 1`. This is a common source of confusion and should be documented clearly in APIs.

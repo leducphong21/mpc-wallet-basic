@@ -1,161 +1,151 @@
-# Tài liệu: party.go
+# Document: party.go
 
-Tài liệu này mô tả nội dung và hành vi của `internal/tss/party.go` (helper functions và wrappers cho TSS flows). Nội dung bằng tiếng Việt, format tương tự `KEYGEN.md`: tổng quan, các struct/chức năng chính, mô tả hàm (inputs/outputs/side-effects), các edge case và gợi ý cải tiến.
+This document describes the contents and behavior of `internal/tss/party.go` (helper functions and wrappers used by TSS flows). It is an English translation of the original Vietnamese file and follows the same format as `KEYGEN.md`: overview, main structs/concepts, detailed function list (inputs/outputs/side-effects), edge cases, improvement suggestions, and a quick cheatsheet.
 
-## Mục lục
-- Tổng quan
-- Các struct/khái niệm chính
-- Danh sách hàm và mô tả chi tiết (inputs/outputs/side-effects)
-- Edge cases & lưu ý
-- Gợi ý cải tiến
-- Tóm tắt nhanh (cheat-sheet)
+## Table of Contents
+- Overview
+- Main structs / concepts
+- Detailed function list (inputs / outputs / side-effects)
+- Edge cases & notes
+- Improvement suggestions
+- Quick cheatsheet
 
-## Tổng quan
-`party.go` chứa các helper functions dùng chung cho cả keygen và signing flows: tạo PartyID từ nodeID, xây dựng `tss.Parameters`, serialize/deserialize message wire bytes cho `tss-lib`, xử lý public key từ `LocalPartySaveData`, và vài tiện ích cho signature (chuyển đổi R/S/V). File cũng cung cấp các constructor wrapper (`NewKeygenParty`, `NewSigningParty`) để tách trực tiếp dependency với `tss-lib` trong code khác.
+## Overview
 
-Mục tiêu của file:
-- Chuẩn hoá mapping giữa domain của ứng dụng (nodeID, wallet) và đối tượng TSS (PartyID, Parameters, ParsedMessage).
-- Cung cấp các hàm tiện ích để giảm sự trùng lặp trong các session (keygen/resharing/signing).
+`party.go` contains helper utilities shared by keygen and signing flows: generating `tss.PartyID` from a nodeID, building `tss.Parameters`, serializing/deserializing wire bytes for `tss-lib` messages, extracting ECDSA public keys from `LocalPartySaveData`, and utilities for signature conversion (R/S/V). The file also exposes small constructor wrappers (`NewKeygenParty`, `NewSigningParty`) to isolate direct `tss-lib` dependencies and make testing/mocking easier.
 
-## Các struct / khái niệm chính
-- `LocalParty` — struct nội bộ mô tả dữ liệu local của một party (PartyID, Parameters, LocalPartySaveData, Key, Index) — dùng làm container khi cần giữ dữ liệu local tạm.
-- `PartyIDGenerator` — (hiện chỉ khai báo) cho mục đích mở rộng nếu cần sinh PartyID tuần tự.
-- `MessageWrapper` — định dạng JSON gửi qua P2P: chứa From/To/IsBroadcast/Data(Raw wire bytes)/Round.
-- `SignatureData` — struct chứa R, S (big.Int) và V (recovery) cho chữ ký.
+The file's goals:
+- Standardize mapping between the application's domain (nodeID, wallet) and TSS primitives (PartyID, Parameters, ParsedMessage).
+- Provide reusable helpers to reduce duplication across sessions (keygen/resharing/signing).
 
-## Danh sách hàm và mô tả chi tiết
+## Main structs / concepts
+- LocalParty (internal concept) — container for a local party's data (PartyID, Parameters, LocalPartySaveData, Key-related fields). Used as an in-memory holder when needed.
+- PartyIDGenerator — (currently a placeholder) intended for sequential PartyID generation if required in the future.
+- MessageWrapper — JSON envelope for sending TSS wire bytes over P2P: From/To/IsBroadcast/Data (raw wire bytes)/Round.
+- SignatureData — structure holding R and S as *big.Int and V (recovery id) as int.
+
+## Detailed function list
 
 - `GeneratePartyID(nodeID string, index int) *tss.PartyID`
-  - Mục đích: Sinh `tss.PartyID` từ `nodeID` (sử dụng keccak hash làm key nội bộ).
-  - Inputs: `nodeID` (chuỗi), `index` (chỉ số, hiện không dùng cho hashing nhưng giữ làm tham số mở rộng).
-  - Outputs: `*tss.PartyID` (Id = nodeID, key = keccak(nodeID)).
-  - Side effects: không có, thuần tạo giá trị.
-  - Lưu ý: PartyID.Id là `nodeID`, nên tìm kiếm/so sánh PartyID thường bằng `Id`.
+  - Purpose: Create a `tss.PartyID` from a `nodeID` (uses Keccak hash as the internal key).
+  - Inputs: `nodeID` string, `index` int (reserved for future use; not used in hashing today).
+  - Outputs: `*tss.PartyID` where `PartyID.Id == nodeID` and the internal key is keccak(nodeID).
+  - Side-effects: none.
+  - Note: `PartyID.Id` equals the original `nodeID`, so lookups/comparisons can use `PartyID.Id`.
 
 - `CreatePartyIDs(nodeIDs []string) tss.SortedPartyIDs`
-  - Mục đích: Chuyển danh sách `nodeIDs` thành `tss.SortedPartyIDs` (bắt buộc cho `tss-lib`).
-  - Inputs: slice các nodeID.
-  - Outputs: `tss.SortedPartyIDs` đã sắp xếp theo key.
-  - Side effects: gọi `GeneratePartyID` cho từng node và `tss.SortPartyIDs`.
-  - Lưu ý: Sắp xếp là cần thiết vì `tss-lib` dựa trên thứ tự này để map parties.
+  - Purpose: Convert a slice of `nodeIDs` into `tss.SortedPartyIDs` required by tss-lib.
+  - Inputs: slice of nodeIDs.
+  - Outputs: `tss.SortedPartyIDs` sorted by the PartyID key.
+  - Side-effects: calls `GeneratePartyID` for each node and `tss.SortPartyIDs`.
+  - Note: Sorting is required because tss-lib maps parties based on this deterministic order.
 
 - `GetPartyIndex(sortedPartyIDs tss.SortedPartyIDs, nodeID string) int`
-  - Mục đích: Trả index của party có `Id == nodeID` trong mảng đã sắp xếp.
-  - Inputs: danh sách party đã sắp xếp, nodeID.
-  - Outputs: index >=0 nếu tìm thấy, -1 nếu không.
+  - Purpose: Return the index of the party whose `Id == nodeID` in the sorted list.
+  - Inputs: `sortedPartyIDs`, `nodeID`.
+  - Outputs: index >= 0 if found, or -1 if not.
 
 - `CreateKeygenParams(partyIDs tss.SortedPartyIDs, partyID *tss.PartyID, threshold, total int) *tss.Parameters`
-  - Mục đích: Tạo `tss.Parameters` dùng cho keygen.
-  - Inputs:
-    - `partyIDs`: danh sách party đã sắp xếp,
-    - `partyID`: PartyID của node cục bộ (ourPartyID),
-    - `threshold`: ngưỡng người dùng (một giá trị "human-friendly"),
-    - `total`: tổng số party.
-  - Outputs: `*tss.Parameters` hoặc `nil` nếu `ourPartyID` không có trong `partyIDs`.
-  - Side effects: Gọi `tss.NewPeerContext` và `tss.NewParameters` với `tssThreshold = threshold - 1` (chú ý mapping threshold).
-  - Lỗi thường gặp: trả `nil` nếu không tìm thấy ourPartyID -> caller cần xử lý.
+  - Purpose: Build `tss.Parameters` for key generation.
+  - Inputs: `partyIDs` (sorted), `partyID` (local PartyID), `threshold` (user-friendly threshold), `total` (total parties).
+  - Outputs: `*tss.Parameters` or `nil` if `partyID` is not present in `partyIDs`.
+  - Side-effects: calls `tss.NewPeerContext` and `tss.NewParameters` with `tssThreshold = threshold - 1` (tss-lib expects t = threshold-1).
+  - Common issue: returns `nil` if `ourPartyID` is not found — callers must handle this case.
 
 - `CreateSigningParams(partyIDs tss.SortedPartyIDs, partyID *tss.PartyID, threshold int) *tss.Parameters`
-  - Mục đích: Tương tự `CreateKeygenParams` nhưng dành cho signing flows.
-  - Lưu ý: cùng quy tắc chuyển `threshold - 1` cho `tss-lib`.
+  - Purpose: Same as `CreateKeygenParams` but for signing flows; converts user threshold to tss-lib threshold.
 
-- `PublicKeyToAddress(pubKey *ecdsa.PublicKey) string` và `PublicKeyToHex(pubKey *ecdsa.PublicKey) string`
-  - Mục đích: Chuyển public key ECDSA sang địa chỉ Ethereum (Hex) và chuỗi hex (raw pubkey bytes).
+- `PublicKeyToAddress(pubKey *ecdsa.PublicKey) string` and `PublicKeyToHex(pubKey *ecdsa.PublicKey) string`
+  - Purpose: Convert an ECDSA public key to an Ethereum-style address (hex) and to a hex string representing public key bytes.
   - Inputs: `*ecdsa.PublicKey`.
-  - Outputs: chuỗi.
-  - Side effects: không có.
+  - Outputs: string address or hex string.
 
 - `GetPublicKeyFromLocalData(localData *keygen.LocalPartySaveData) (*ecdsa.PublicKey, error)`
-  - Mục đích: Lấy public key ECDSA từ `LocalPartySaveData` (tss LocalParty save data contains ECDSAPub).
-  - Inputs: `LocalPartySaveData` từ `tss-lib`.
-  - Outputs: `*ecdsa.PublicKey`, error.
-  - Side effects: không có; chuyển X/Y sang `ecdsa.PublicKey`.
+  - Purpose: Extract an ECDSA public key from `LocalPartySaveData` (the save data returned by keygen).
+  - Inputs: `LocalPartySaveData` from tss-lib.
+  - Outputs: `*ecdsa.PublicKey` and error.
+  - Side-effects: none; constructs `ecdsa.PublicKey` from stored X/Y coordinates.
 
 - `RecoverPublicKey(localData *keygen.LocalPartySaveData) (*ecdsa.PublicKey, string, error)`
-  - Mục đích: Wrapper để trả cả public key và address (Ethereum hex string).
+  - Purpose: Convenience wrapper to return both public key and its Ethereum address.
   - Inputs: `LocalPartySaveData`.
   - Outputs: `(pubKey, address, error)`.
 
 - `MessageWrapper` struct
-  - Mục đích: Định nghĩa định dạng JSON gửi qua P2P để bọc wire bytes của `tss.Message`.
-  - Fields: From, To, IsBroadcast, Data, Round.
-  - Lưu ý: `To` được dùng cho point-to-point; để trống nếu broadcast.
+  - Purpose: JSON envelope for P2P transport of TSS wire bytes.
+  - Fields: `From string`, `To string` (empty for broadcast), `IsBroadcast bool`, `Data []byte`, `Round int` (optional).
+  - Note: `To` is used for point-to-point messages.
 
 - `SerializeMessage(msg tss.Message) (*MessageWrapper, error)`
-  - Mục đích: Lấy wire bytes từ `tss.Message` (msg.WireBytes()) và build `MessageWrapper` với metadata (From, IsBroadcast, To).
+  - Purpose: Obtain wire bytes from `tss.Message` (msg.WireBytes()) and build a `MessageWrapper` with metadata (`From`, `IsBroadcast`, `To`).
   - Inputs: `tss.Message`.
-  - Outputs: `*MessageWrapper` hoặc error.
-  - Side effects: đọc routing info từ `msg.WireBytes()`.
-  - Lưu ý: Caller thường JSON-marshal wrapper rồi gửi qua P2P.
+  - Outputs: `*MessageWrapper` or error.
+  - Side-effects: none; callers typically JSON-marshal the wrapper and send via P2P.
 
 - `DeserializeMessage(wrapper *MessageWrapper, partyIDs tss.SortedPartyIDs) (tss.ParsedMessage, error)`
-  - Mục đích: Dựa vào `wrapper.From` tìm `fromPartyID` trong `partyIDs` rồi gọi `tss.ParseWireMessage` để nhận `tss.ParsedMessage`.
-  - Inputs: wrapper, danh sách partyIDs.
-  - Outputs: `tss.ParsedMessage` hoặc error nếu không tìm sender hoặc parse thất bại.
-  - Side effects: không có.
+  - Purpose: Use `wrapper.From` to locate the sending party in `partyIDs` and call `tss.ParseWireMessage` on the wrapper's data.
+  - Inputs: `MessageWrapper`, `partyIDs`.
+  - Outputs: `tss.ParsedMessage` or error if sender not found or parse fails.
 
 - `SignatureData` struct + `GetSignature(signData *common.SignatureData) *SignatureData`
-  - Mục đích: Chuyển `common.SignatureData` (byte slices) của tss-lib thành struct với `big.Int` R/S và V int.
+  - Purpose: Convert `common.SignatureData` (byte slices) from tss-lib into a `SignatureData` struct with `big.Int` R and S and integer V.
   - Inputs: `*common.SignatureData`.
   - Outputs: `*SignatureData`.
-  - Side effects: none.
 
-- `SignatureToBytes(sig *SignatureData) []byte` và `SignatureToHex(sig *SignatureData) string`
-  - Mục đích: Chuyển signature thành 65-byte format (r||s||v) và hex string tương ứng.
+- `SignatureToBytes(sig *SignatureData) []byte` and `SignatureToHex(sig *SignatureData) string`
+  - Purpose: Convert signature into 65-byte format (r||s||v) and corresponding hex string.
   - Inputs: `*SignatureData`.
-  - Outputs: byte slice (65 bytes) hoặc hex string.
-  - Side effects: đảm bảo r và s được padded lên 32 bytes mỗi cái.
-  - Lưu ý: V được viết ở byte thứ 64.
+  - Outputs: []byte (65 bytes) or hex string.
+  - Side-effects: ensure R and S are left-padded to 32 bytes each; V occupies the last byte.
 
 - `PrepareKeysForSigning(localData *keygen.LocalPartySaveData, signerIDs []string) (*keygen.LocalPartySaveData, error)`
-  - Mục đích: Tạo bản sao `LocalPartySaveData` phù hợp cho một nhóm signer con (tùy chỉnh, hiện chỉ copy/nếu cần sắp xếp ids).
-  - Inputs: original localData, danh sách signerIDs.
-  - Outputs: bản localData mới (hiện là shallow copy) hoặc error.
-  - Side effects: sắp xếp signerIDs, sao chép struct.
-  - Lưu ý: hiện hàm trả shallow copy; tùy dùng thực tế có thể cần rebuild index/ks tùy theo thứ tự.
+  - Purpose: Create a copy of `LocalPartySaveData` suitable for a subgroup of signers (currently performs a shallow copy and may sort signerIDs).
+  - Inputs: original `localData`, `signerIDs` subset.
+  - Outputs: new `LocalPartySaveData` (shallow copy) or error.
+  - Side-effects: sorts signerIDs and copies the struct.
+  - Note: As implemented today this is a shallow copy; if localData contains index-dependent structures the function may need to rebuild those mappings.
 
 - `GetOriginalIndex(localData *keygen.LocalPartySaveData, nodeID string) (int, error)`
-  - Mục đích: Tìm chỉ số tương ứng của nodeID trong `localData.Ks` hoặc so sánh bằng hash.
-  - Inputs: localData, nodeID.
-  - Outputs: index hoặc error nếu không tìm thấy.
-  - Lưu ý: so sánh sử dụng `id.String() == nodeID` hoặc bằng `Keccak256Hash(nodeID)`.
+  - Purpose: Find the index corresponding to `nodeID` in `localData` (for example within `localData.Ks`) using stored IDs or hash comparison.
+  - Inputs: `localData`, `nodeID`.
+  - Outputs: index or error if not found.
+  - Note: Comparison may use `id.String() == nodeID` or a keccak(nodeID) match.
 
 - `BuildSigningPartyIDs(localData *keygen.LocalPartySaveData, signerNodeIDs []string) (tss.SortedPartyIDs, error)`
-  - Mục đích: Xây dựng `tss.SortedPartyIDs` cho signing flow (chỉ gọi `CreatePartyIDs` với signerNodeIDs hiện tại).
-  - Inputs: localData, signerNodeIDs.
-  - Outputs: partyIDs (sorted) hoặc error.
-  - Side effects: không có nhiều logic hiện tại; có thể extend để re-map index dựa trên localData.
+  - Purpose: Build `tss.SortedPartyIDs` for a signing subgroup. Currently this calls `CreatePartyIDs` with `signerNodeIDs` but may be extended to remap indices based on `localData`.
+  - Inputs: `localData`, `signerNodeIDs`.
+  - Outputs: sorted party IDs or error.
 
 - `NewKeygenParty(params *tss.Parameters, outChan chan tss.Message, endChan chan *keygen.LocalPartySaveData) *keygen.LocalParty`
-  - Mục đích: Wrapper constructor cho `keygen.NewLocalParty` (tách dependency trực tiếp khỏi chỗ gọi nếu cần mock).
+  - Purpose: Wrapper constructor for `keygen.NewLocalParty` so callers can avoid direct dependency on the concrete tss type.
   - Inputs: `params`, `outChan`, `endChan`.
   - Outputs: `*keygen.LocalParty`.
-  - Side effects: gọi `keygen.NewLocalParty` và cast.
-  - Lưu ý an toàn: cast `.(*keygen.LocalParty)` giả định implementation; nếu thư viện đổi, caller có thể panic.
+  - Side-effects: calls `keygen.NewLocalParty` and casts the result.
+  - Safety note: the cast `.(*keygen.LocalParty)` assumes the library returns this concrete type; if the library changes the cast may panic.
 
 - `NewSigningParty(msg *big.Int, params *tss.Parameters, key *keygen.LocalPartySaveData, outChan chan tss.Message, endChan chan *common.SignatureData) *signing.LocalParty`
-  - Mục đích: Wrapper cho `signing.NewLocalParty`.
-  - Inputs: message (hash), params, key (local save data), outChan, endChan.
+  - Purpose: Wrapper for `signing.NewLocalParty`.
+  - Inputs: message (hash), `params`, `key` (local save data), `outChan`, `endChan`.
   - Outputs: `*signing.LocalParty`.
-  - Side effects: gọi bên ngoài library.
+  - Side-effects: calls into the external library.
 
-## Edge cases & lưu ý
-- Mapping threshold: file rõ ràng áp dụng quy tắc "user threshold => tssThreshold = threshold - 1". Khi gọi từ API, hãy đảm bảo tài liệu API ghi rõ quy tắc này để tránh nhầm lẫn.
-- `GeneratePartyID` dùng keccak(nodeID) để làm key. Nếu nodeID format thay đổi, PartyID mapping có thể không khớp qua các bản ghi cũ.
-- `SerializeMessage`/`DeserializeMessage` giả định wire bytes từ `tss-lib` là đúng và `wrapper.From` nằm trong `partyIDs`. Nếu message đến từ node không nằm trong `partyIDs`, hàm trả lỗi và caller phải log/ignore.
-- `NewKeygenParty`/`NewSigningParty` trả kết quả bằng cách cast concrete type của `tss-lib`. Nếu `tss-lib` thay đổi kiểu trả về, cast này có thể panic — cân nhắc chuyển sang interface `tss.Party` hoặc check kiểu an toàn `if p, ok := ....(*keygen.LocalParty); ok {}`.
-- `PrepareKeysForSigning` hiện trả shallow copy; nếu localData có field phụ thuộc index/ordering, cần rebuild các maps/ks tương ứng.
+## Edge cases & notes
+- Threshold mapping: the code uses the convention `userThreshold -> tssThreshold = threshold - 1`. Be explicit in API docs about this to avoid client confusion.
+- `GeneratePartyID` uses `keccak(nodeID)` as the PartyID key. If the `nodeID` format changes across versions, PartyID mapping may break relative to previously stored data.
+- `SerializeMessage`/`DeserializeMessage` assume the wire bytes from `tss-lib` are valid and that `wrapper.From` exists in `partyIDs`. If a message arrives from a sender not present in `partyIDs`, the function returns an error and callers should log or ignore it.
+- `NewKeygenParty`/`NewSigningParty` perform concrete casts to library types; if the library changes return types these casts may panic—prefer returning `tss.Party` interfaces or perform safe type assertions.
+- `PrepareKeysForSigning` currently returns a shallow copy. If `localData` contains fields that depend on party order/index, the function must rebuild those fields for the signer subgroup.
 
-## Gợi ý cải tiến
-- Thay vì cast trực tiếp `.(*keygen.LocalParty)`/`.(*signing.LocalParty)`, export factory trả `tss.Party` interface hoặc cung cấp adapter để tránh panic khi thư viện thay đổi.
-- Bổ sung unit tests cho `GetOriginalIndex`, `PrepareKeysForSigning`, `SerializeMessage`/`DeserializeMessage` bằng cách dùng test fixtures (fake LocalPartySaveData, fake tss messages).
-- Nếu cần hỗ trợ resharing với subgroups, mở rộng `BuildSigningPartyIDs` để map lại các index dựa trên `localData.Ks`.
-- Thêm logging debug trong `GetOriginalIndex` khi không tìm thấy để dễ chẩn đoán mismatch id vs hash.
+## Improvement suggestions
+- Instead of directly casting to `*keygen.LocalParty`/`*signing.LocalParty`, have factory functions return the `tss.Party` interface or provide adapters to avoid panics if the library changes.
+- Add unit tests for `GetOriginalIndex`, `PrepareKeysForSigning`, and `SerializeMessage`/`DeserializeMessage` using test fixtures (fake `LocalPartySaveData`, fake tss messages).
+- If subgroup resharing is required, extend `BuildSigningPartyIDs` so it remaps indices using `localData` and reconstructs required index-based metadata.
+- Add debug logs in `GetOriginalIndex` when a lookup fails to ease diagnosis of ID vs hash mismatches.
 
-## Tóm tắt nhanh (cheat-sheet)
-- PartyID: GeneratePartyID(nodeID) => PartyID.Id == nodeID, key == keccak(nodeID)
-- Params: CreateKeygenParams/ CreateSigningParams (userThreshold -> tssThreshold = threshold - 1)
-- Message flow: SerializeMessage -> json.Marshal -> send via P2P; Receive -> json.Unmarshal -> DeserializeMessage -> party.Update
-- Signatures: SignatureData (R,S,V) -> SignatureToBytes (r||s||v) -> SignatureToHex
+## Quick cheatsheet
+- PartyID: `GeneratePartyID(nodeID)` => `PartyID.Id == nodeID`, key = keccak(nodeID)
+- Params: `CreateKeygenParams` / `CreateSigningParams` (userThreshold -> tssThreshold = threshold - 1)
+- Message flow: `SerializeMessage` -> json.Marshal -> send via P2P; Receive -> json.Unmarshal -> `DeserializeMessage` -> `party.Update`
+- Signatures: `SignatureData` (R,S,V) -> `SignatureToBytes` (r||s||v) -> `SignatureToHex`
 
 ---
