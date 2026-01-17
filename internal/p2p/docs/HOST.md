@@ -1,218 +1,213 @@
-# Tài liệu: internal/p2p/host.go
+# Document: internal/p2p/host.go
 
-Tài liệu này mô tả chi tiết file `internal/p2p/host.go` trong dự án (bằng tiếng Việt). Nội dung bao gồm: mục đích, cấu trúc, API công khai, luồng hoạt động chính, ví dụ sử dụng, lưu ý concurrency, một số tình huống gỡ lỗi và đề xuất cải tiến.
+This document describes `internal/p2p/host.go` in detail (English translation). It covers purpose, structure, public API, main flows, usage examples, concurrency notes, common troubleshooting scenarios, and suggested improvements.
 
-## Tổng quan
+## Overview
 
-`host.go` triển khai `P2PHost` — thành phần lõi của tầng mạng P2P trong dự án. `P2PHost` tích hợp các phần sau:
-- Libp2p `host.Host` (node P2P thực tế)
+`host.go` implements `P2PHost` — the core networking component of the project's P2P layer. `P2PHost` integrates the following subsystems:
+- A libp2p `host.Host` instance (the actual P2P node)
 - Discovery (DHT + mDNS)
 - PubSub manager (GossipSub wrapper)
-- NodeManager (quản lý metadata node)
+- NodeManager (node metadata manager)
 
-Nhiệm vụ chính của `P2PHost`:
-- Khởi tạo libp2p host với các tuỳ chọn bảo mật/relay/NAT.
-- Tạo/khởi động các thành phần con (Discovery, PubSub, NodeManager).
-- Cung cấp API gửi/nhận message (stream-based & pubsub), connect tới bootstrap peers.
-- Đăng ký handler và điều phối message đến các handler tương ứng.
-- Quản lý danh sách peer kết nối nội bộ và phản hồi các sự kiện kết nối/đứt kết nối.
+Primary responsibilities of `P2PHost`:
+- Initialize the libp2p host with security/relay/NAT options.
+- Create and manage child components (Discovery, PubSub, NodeManager).
+- Provide APIs for sending/receiving messages (stream-based and pubsub), and connecting to bootstrap peers.
+- Register handlers and route incoming messages to the appropriate handlers.
+- Maintain an internal connection peer cache and respond to connect/disconnect events.
 
-File này cũng chứa một số hàm tiện ích: nạp/sinh khoá (Ed25519), đọc/ghi độ dài message (uint32), và helpers để build địa chỉ P2P đầy đủ.
+This file also includes helper functions: key loading/generation (Ed25519), writing/reading framed message lengths (uint32), and helpers for building full libp2p addresses.
 
-## Hằng số
+## Constants
 
-- `ProtocolTSS`, `ProtocolKeygen`, `ProtocolSign` — ID các protocol stream được host lắng nghe.
+- `ProtocolTSS`, `ProtocolKeygen`, `ProtocolSign` — protocol IDs the host listens on for streams.
 
-## Struct chính: `P2PHost`
+## Main struct: `P2PHost`
 
-Các trường quan trọng:
-- `host host.Host` — instance libp2p.
-- `ctx context.Context`, `cancel context.CancelFunc` — quản lý vòng đời và huỷ các goroutine.
-- `cfg *config.P2PConfig` — cấu hình P2P (listen address, port, bootstrap peers, ...).
-- `nodeID string` — id tầng ứng dụng (không phải peer.ID).
+Important fields:
+- `host host.Host` — libp2p host instance.
+- `ctx context.Context`, `cancel context.CancelFunc` — lifecycle context for goroutines.
+- `cfg *config.P2PConfig` — P2P configuration (listen address, port, bootstrap peers, etc.).
+- `nodeID string` — application-level node id (not `peer.ID`).
 
-Thành phần con:
-- `discovery *Discovery` — service discovery (có thể nil nếu khởi tạo thất bại).
-- `pubsub *PubSubManager` — quản lý pubsub (GossipSub).
-- `nodeManager *NodeManager` — quản lý metadata node.
+Child components:
+- `discovery *Discovery` — discovery service (may be nil if initialization failed).
+- `pubsub *PubSubManager` — pubsub manager (GossipSub wrapper).
+- `nodeManager *NodeManager` — node metadata manager.
 
-Xử lý message:
-- `msgHandlers map[string]MessageHandler` — map từ message type đến handler.
-- `msgChan chan *types.P2PMessage` — kênh trung tâm để nhận message từ stream và pubsub.
+Message handling:
+- `msgHandlers map[string]MessageHandler` — mapping from message type to handler.
+- `msgChan chan *types.P2PMessage` — central channel for messages from streams and pubsub.
 
 Peer cache:
-- `peers map[peer.ID]*PeerInfo` — cache các peer đã kết nối (cập nhật ở onPeerConnected / onPeerDisconnected).
-- `peersMu sync.RWMutex` — bảo vệ `peers`.
+- `peers map[peer.ID]*PeerInfo` — cache of connected peers (updated by onPeerConnected / onPeerDisconnected).
+- `peersMu sync.RWMutex` — protects the `peers` map.
 
 Logger: `log *logrus.Entry`.
 
-## Khởi tạo: `NewP2PHost(ctx, cfg, nodeID, keyFile)`
+## Initialization: `NewP2PHost(ctx, cfg, nodeID, keyFile)`
 
-Luồng chính:
-1. Tải hoặc sinh private key bằng `loadOrGenerateKey(keyFile)` (Ed25519) và lưu vào file nếu mới tạo.
-2. Tạo multiaddr lắng nghe từ `cfg.ListenAddr`/`cfg.Port`.
-3. Tạo libp2p host bằng `libp2p.New(...)` với các option: Identity, ListenAddrs, Security (TLS + Noise), relay, NATPortMap, HolePunching.
-4. Tạo `P2PHost` object và khởi tạo kênh/structs (msgHandlers, msgChan buffer 1000, peers map).
-5. Đăng ký stream handlers cho các protocol: `ProtocolTSS`, `ProtocolKeygen`, `ProtocolSign`.
-6. Đăng ký network notify callbacks (ConnectedF, DisconnectedF) trỏ đến onPeerConnected/onPeerDisconnected.
-7. Khởi tạo `NodeManager`.
-8. Khởi tạo `PubSubManager` (và nếu thất bại, đóng host và trả lỗi).
-9. Parse bootstrap peers từ cấu hình và tạo `Discovery` service (DHT/mDNS). Nếu discovery khởi tạo thất bại, `P2PHost` vẫn trả về instance nhưng discovery có thể nil.
+Main steps:
+1. Load or generate the private key using `loadOrGenerateKey(keyFile)` (Ed25519). If a new key was created, it is saved to `keyFile`.
+2. Build listen multiaddrs from `cfg.ListenAddr` / `cfg.Port`.
+3. Create the libp2p host using `libp2p.New(...)` with options: Identity, ListenAddrs, Security (TLS + Noise), relay support, NAT port mapping, and Hole Punching.
+4. Construct the `P2PHost` object and initialize channels/structures (msgHandlers, msgChan with buffer 1000, peers map).
+5. Register stream handlers for the protocols: `ProtocolTSS`, `ProtocolKeygen`, `ProtocolSign`.
+6. Register network notify callbacks (ConnectedF, DisconnectedF) to call onPeerConnected/onPeerDisconnected.
+7. Initialize `NodeManager`.
+8. Initialize `PubSubManager`. If PubSub initialization fails, the host is closed and the error is returned.
+9. Parse bootstrap peers from configuration and create the `Discovery` service (DHT/mDNS). If discovery fails to initialize, `NewP2PHost` still returns a host instance but the discovery field may be nil.
 
-Kết quả: trả về `*P2PHost` đã sẵn sàng để Start.
+Result: returns a ready `*P2PHost` instance.
 
 ## Start / Stop
 
 - `Start()`:
-  - Kết nối tới bootstrap peers (gọi `ConnectToPeer` theo danh sách cfg).
-  - Khởi `NodeManager.Start()`.
-  - Khởi `pubsub.Start()`.
-  - Nếu discovery không nil thì khởi discovery.
-  - Khởi 3 goroutine chính:
-    - `handleMessages()` — đọc message từ `msgChan` và dispatch tới handler tương ứng.
-    - `handlePubSubMessages()` — đọc message từ `pubsub.IncomingChan()` và chuyển sang `msgChan`.
-    - `handleDiscoveredPeers()` — đọc peer từ discovery.PeerChan() (nếu discovery bật).
+  - Connect to configured bootstrap peers (calls `ConnectToPeer` for each address in cfg).
+  - Start `NodeManager`.
+  - Start `pubsub.Start()`.
+  - Start discovery if available.
+  - Launch three main goroutines:
+    - `handleMessages()` — reads from `msgChan` and dispatches messages to the registered handlers.
+    - `handlePubSubMessages()` — reads from `pubsub.IncomingChan()` and forwards messages to `msgChan`.
+    - `handleDiscoveredPeers()` — reads peers from `discovery.PeerChan()` (if discovery is enabled).
 
 - `Stop()`:
-  - Gọi `p.cancel()` để huỷ context.
-  - Dừng discovery/pubsub/nodeManager nếu tồn tại (gọi Stop() và log lỗi nếu có).
-  - Đóng `msgChan`.
-  - Đóng libp2p host (`p.host.Close()`).
+  - Call `p.cancel()` to cancel the host context.
+  - Stop discovery/pubsub/nodeManager if present (call their `Stop()` methods and log errors if any).
+  - Close `msgChan`.
+  - Close the libp2p host (`p.host.Close()`).
 
-Lưu ý: `Stop()` cố gắng dọn dẹp các thành phần con; caller nên chờ hoàn tất nếu cần đảm bảo teardown sạch.
+Note: `Stop()` attempts to gracefully shut down child components; callers should wait for teardown to complete if a clean shutdown is required.
 
-## API gửi/kết nối
+## Connection and send APIs
 
 - `ConnectToPeer(addrStr string) error`:
-  - Parse multiaddr, chuyển thành `peer.AddrInfo` và gọi `p.host.Connect(p.ctx, peerInfo)`.
-  - Log kết quả.
+  - Parse the multiaddr string, obtain `peer.AddrInfo`, then call `p.host.Connect(p.ctx, peerInfo)`.
+  - Log the outcome.
 
 - `SendMessage(peerID peer.ID, protocolID string, msg *types.P2PMessage) error`:
-  - Tạo stream tới peer với `p.host.NewStream` cho `protocolID`.
-  - Marshal message JSON.
-  - Ghi length (uint32 big-endian) rồi write payload — sử dụng `writeUint32`/`readUint32` để thực hiện framing.
-  - Đóng stream và trả lỗi nếu có.
+  - Create a stream to the peer via `p.host.NewStream` for the given `protocolID`.
+  - Marshal the message to JSON.
+  - Write a uint32 length prefix (big-endian) followed by the payload using helper functions `writeUint32`/`readUint32` for framing.
+  - Close the stream and return any error.
 
 - `BroadcastMessage(msg *types.P2PMessage) error`:
-  - Wrapper gọi `p.pubsub.Publish(TopicBroadcast, msg)` (sử dụng PubSub manager).
+  - Wrapper that publishes to the broadcast topic using `p.pubsub.Publish(TopicBroadcast, msg)`.
 
 - `PublishToTopic(topic string, msg *types.P2PMessage) error`:
-  - Gọi `p.pubsub.Publish(topic, msg)`.
+  - Calls `p.pubsub.Publish(topic, msg)`.
 
 - `RegisterHandler(msgType string, handler MessageHandler)`:
-  - Ghi handler vào `p.msgHandlers` để xử lý trong `handleMessages()`.
+  - Registers a handler in `p.msgHandlers` to be invoked by `handleMessages()`.
 
-- Các getters: `GetPeerID()`, `GetNodeID()`, `GetAddrs()`, `GetFullAddrs()`, `GetConnectedPeers()`, `GetPeerByNodeID()`.
+- Getters: `GetPeerID()`, `GetNodeID()`, `GetAddrs()`, `GetFullAddrs()`, `GetConnectedPeers()`, `GetPeerByNodeID()`.
 
-## Xử lý stream đến: `handleStream` và `handleTSS/Keygen/Sign`
+## Incoming stream handling: `handleStream` and protocol-specific wrappers
 
-- `handleStream(stream, protocolType)` làm:
-  - Đọc uint32 length, sau đó đọc payload đúng length.
-  - Unmarshal payload JSON thành `types.P2PMessage`.
-  - Log thông tin message (protocol, type, from, to, session, round, data_len).
-  - Gửi message vào `p.msgChan` (non-blocking send với select cho case `<-p.ctx.Done()` để trả về khi context huỷ).
+- `handleStream(stream, protocolType)` performs the following:
+  - Read a uint32 payload length, then read exactly that many bytes for the payload.
+  - Unmarshal the payload JSON into `types.P2PMessage`.
+  - Log message metadata (protocol, type, from, to, session, round, data length).
+  - Send the message into `p.msgChan` (the send is in a select that also listens for `<-p.ctx.Done()` to return when the context is canceled).
 
-- `handleTSSStream`, `handleKeygenStream`, `handleSignStream` chỉ gọi `handleStream` với `protocolType` tương ứng.
+- `handleTSSStream`, `handleKeygenStream`, `handleSignStream` call `handleStream` with the respective protocol type.
 
-Ghi chú: framing bằng length trước payload cho phép đọc chính xác dữ liệu qua stream TCP-like.
+Note: framing with a length prefix allows precise message reads over stream-oriented transports.
 
-## Vòng dispatch message: `handleMessages` và `handlePubSubMessages`
+## Message dispatch loops: `handleMessages` and `handlePubSubMessages`
 
-- `handleMessages()` lắng nghe `p.msgChan` và cho mỗi message thực hiện:
-  - Log level Info với thông tin message.
-  - Tra map `p.msgHandlers[msg.Type]` và gọi handler nếu tồn tại; log lỗi nếu handler trả về lỗi.
-  - Nếu handler không đăng ký, log thông tin.
+- `handleMessages()` reads from `p.msgChan` and for each message:
+  - Logs (Info level) message details.
+  - Looks up a handler in `p.msgHandlers[msg.Type]` and calls it if found; logs any handler error.
+  - If no handler is registered, logs that fact.
 
-- `handlePubSubMessages()` đọc từ `p.pubsub.IncomingChan()` (nếu pubsub không nil) và forward message vào `p.msgChan`.
-  - Nếu `p.msgChan` nhận được message, ghi log "Forwarded pubsub message"; nếu context huỷ thì return.
+- `handlePubSubMessages()` reads from `p.pubsub.IncomingChan()` (if pubsub is enabled) and forwards messages into `p.msgChan`.
+  - If forwarded successfully, logs "Forwarded pubsub message"; if the context is canceled, returns.
 
-Lưu ý: cả hai vòng đều chạy liên tục và rely vào context để dừng.
+Both loops run until the context is canceled and rely on the context to terminate.
 
-## Xử lý peer discovered: `handleDiscoveredPeers` và peer events
+## Discovered peer handling and peer events
 
-- `handleDiscoveredPeers()` đọc từ `p.discovery.PeerChan()` và log peer discovered (peer.ID, addrs). Hiện tại không tự động connect — chỉ log.
+- `handleDiscoveredPeers()` reads from `p.discovery.PeerChan()` and logs discovered peers (peer.ID and addresses). Currently it does not automatically connect — it only logs.
 
-- Mạng libp2p gọi callback ConnectedF/DisconnectedF đã đăng ký tại khởi tạo:
-  - `onPeerConnected(peerID)` cập nhật `p.peers` (lock), lấy addrs từ peerstore, set Status và LastSeen, log.
-  - `onPeerDisconnected(peerID)` xóa entry khỏi `p.peers` và log.
+- libp2p network notify callbacks (ConnectedF/DisconnectedF) registered at initialization call:
+  - `onPeerConnected(peerID)` — updates `p.peers` under lock, reads addresses from the peerstore, sets status and LastSeen, and logs the event.
+  - `onPeerDisconnected(peerID)` — removes the entry from `p.peers` and logs the event.
 
-## Utils: key management + framing
+## Helpers: key management & framing
 
 - `loadOrGenerateKey(keyFile string) (crypto.PrivKey, error)`:
-  - Nếu `keyFile` tồn tại: đọc bytes và `crypto.UnmarshalPrivateKey`.
-  - Nếu không tồn tại: `crypto.GenerateKeyPairWithReader(crypto.Ed25519, 2048, rand.Reader)`, `crypto.MarshalPrivateKey` và lưu file với mode 0600.
-  - Trả về private key để dùng làm Identity cho host.
+  - If `keyFile` exists: read bytes and `crypto.UnmarshalPrivateKey` to get the private key.
+  - If not present: generate a new key with `crypto.GenerateKeyPairWithReader(crypto.Ed25519, 2048, rand.Reader)`, marshal the key with `crypto.MarshalPrivateKey`, and save to `keyFile` with mode `0600`.
+  - Returns the private key to be used as the host identity.
 
-- `writeUint32(w io.Writer, n uint32) error` và `readUint32(r io.Reader) (uint32, error)`
-  - Hai hàm hỗ trợ framing: ghi/đọc 4 byte big-endian cho chiều dài payload.
+- `writeUint32(w io.Writer, n uint32) error` and `readUint32(r io.Reader) (uint32, error)`:
+  - Two helpers for framing: write/read 4-byte big-endian payload lengths.
 
-## Concurrency và resource considerations
+## Concurrency and resource notes
 
-- Context: `p.ctx` và `p.cancel` dùng để huỷ mọi goroutine do host khởi tạo. Đảm bảo `Stop()` gọi `p.cancel()` trước khi đóng host.
-- Channels: `msgChan` có buffer 1000; tùy workload, buffer này có thể cần tăng/giảm để tránh drop hoặc OOM.
-- Peers map protected bằng `peersMu` (RWMutex) để truy cập an toàn từ nhiều goroutine.
-- Khi tạo PubSub/Discovery/NodeManager: nếu một component khởi tạo thất bại, `NewP2PHost` cố gắng đóng host và trả lỗi (với PubSub), hoặc log và tiếp tục (với Discovery) — caller cần biết trạng thái từng component.
-- `SendMessage` mở stream, ghi dữ liệu rồi đóng stream. Đảm bảo stream được đóng trong defer để tránh leak socket.
+- Context: `p.ctx` and `p.cancel` are used to cancel all goroutines spawned by the host. Ensure `Stop()` calls `p.cancel()` prior to closing the host in order to avoid races.
+- Channels: `msgChan` is buffered with capacity 1000. Depending on workload, this buffer may need tuning to avoid drops or excessive memory usage.
+- Peer map: `peers` is guarded by `peersMu` (RWMutex) to allow safe concurrent access from multiple goroutines.
+- Component initialization: when creating PubSub/Discovery/NodeManager, failures are handled differently: PubSub error causes `NewP2PHost` to close the host and return an error; Discovery initialization failure is logged and the host continues without discovery. Callers should be aware which subsystems are active.
+- `SendMessage` opens and closes a stream for each send; ensure streams are closed (deferred) to avoid leaking sockets.
 
-## Edge cases / Lỗi thường gặp
+## Edge cases and common errors
 
-- Key file: nếu quyền file không đúng (không thể ghi) thì sinh khoá sẽ fail khi ghi file. Kiểm tra quyền trước khi khởi động.
-- Port/Listen errors: nếu `cfg.ListenAddr`/`cfg.Port` bị chiếm dụng hoặc sai định dạng, host creation sẽ fail.
-- PubSub khởi tạo thất bại: `NewP2PHost` sẽ đóng host và trả lỗi — kiểm tra logger để xác định nguyên nhân (ví dụ dependency libp2p thiếu, hoặc cấu hình pubsub không hợp lệ).
-- Discovery nil: nếu discovery khởi tạo thất bại, `handleDiscoveredPeers` và các behavior dựa vào discovery không chạy; code log cảnh báo nhưng host vẫn hoạt động.
-- Channel blocking: nếu consumer `msgChan` quá chậm, kênh có thể đầy và producer (handleStream) sẽ block tại select (chọn case msgChan <- &msg hoặc <-ctx.Done()). Hiện select chỉ có hai case; trường hợp kênh đầy thì select block cho đến khi ctx.Done() hoặc chỗ nhận rảnh. Để tránh block dài, có thể sửa thành non-blocking send kèm retry/queue.
+- Key file permission issues: if the file cannot be written due to permissions, key generation will fail. Check file permissions before startup.
+- Port/listen errors: if `cfg.ListenAddr` or `cfg.Port` are invalid or already in use, host creation fails.
+- PubSub initialization failure: `NewP2PHost` will close the host and return an error — check logs for root cause (missing dependencies, misconfiguration).
+- Discovery nil: if discovery fails to initialize, `handleDiscoveredPeers` and discovery-dependent behavior will not run; the host logs the condition and remains operational for other features.
+- Channel blocking: if consumers of `msgChan` are too slow, producers (e.g., `handleStream`) may block in the select (which has two cases: send to msgChan or `<-p.ctx.Done()`). To avoid long blocking periods, consider switching to non-blocking sends with retries or using an intermediate bounded queue with backoff.
 
-## Ví dụ sử dụng (ngắn)
+## Short usage example
 
-Khởi tạo và chạy host:
+A minimal example to create and run the host (simplified):
 
-```go
-cfg := config.LoadP2PConfigFromFile("configs/node1.yaml")
-host, err := p2p.NewP2PHost(context.Background(), cfg, "node-1", "./p2pkey")
-if err != nil {
-    log.Fatal(err)
-}
-
-if err := host.Start(); err != nil {
-    log.Fatal(err)
-}
-
+```
+# Pseudo-code (illustrative only)
+cfg = config.LoadP2PConfigFromFile("configs/node1.yaml")
+host, err = p2p.NewP2PHost(context.Background(), cfg, "node-1", "./p2pkey")
+if err != nil { log.Fatal(err) }
+if err := host.Start(); err != nil { log.Fatal(err) }
 defer host.Stop()
 
-// Đăng handler cho message type
+# Register a handler for keygen messages
 host.RegisterHandler("keygen_round", func(msg *types.P2PMessage) error {
-    // xử lý message
+    # handle message
     return nil
 })
 
-// Kết nối tới peer cụ thể
+# Connect to a peer and send a message
 _ = host.ConnectToPeer("/ip4/1.2.3.4/tcp/4001/p2p/Qm...")
-
-// Gửi message qua stream
 _ = host.SendMessage(remotePeerID, p2p.ProtocolKeygen, &types.P2PMessage{Type: MsgTypeKeygenRound, Data: payload})
-
-// Publish broadcast
 _ = host.BroadcastMessage(&types.P2PMessage{Type: "broadcast", Data: payload})
 ```
 
-## Gỡ lỗi (Troubleshooting)
+## Troubleshooting
 
-- Nếu host không khởi động:
-  - Kiểm tra lỗi trả về từ `NewP2PHost` (thường chứa nguyên nhân: key load, multiaddr parse, libp2p.New error, pubsub init error).
-- Nếu không thấy peer mặc dù bootstrap có trong cấu hình:
-  - Kiểm tra `ConnectToPeer` lỗi kết nối (firewall, NAT, port closed).
-  - Kiểm tra full addrs (`GetFullAddrs()`) để xác thực node đang lắng nghe trên địa chỉ mong muốn.
-- Nếu message không tới tay handler:
-  - Kiểm tra `msgHandlers` đã Register đúng type chưa.
-  - Kiểm tra `msgChan` có bị block hay không (consumer xử lý kịp không?).
-- Nếu discovery không trả peer:
-  - Kiểm tra bootstrap peers trong cấu hình và log của Discovery (DHT bootstrap, mDNS availability).
+- Host fails to start:
+  - Check the error returned by `NewP2PHost` (common causes: key file load/generation failure, multiaddr parsing errors, libp2p.New error, pubsub initialization failure).
 
-## Gợi ý cải tiến
+- Bootstrap peers configured but no peers discovered:
+  - Check `ConnectToPeer` connection errors (firewall, NAT, closed port).
+  - Verify the listening addresses returned by `GetFullAddrs()` to ensure the node is listening on expected addresses.
 
-- Tách rõ ràng lifecycle quản lý các component: nếu một component (như Discovery) khởi tạo thất bại, có thể expose trạng thái component qua `P2PHost` để caller xử lý.
-- Xử lý backpressure: thay vì block khi gửi vào `msgChan`, gửi non-blocking với retry/backoff hoặc cung cấp metrics + circuit-breaker.
-- Thêm cấu hình cho kích thước `msgChan` và các timeout stream.
-- Bảo mật key file: hỗ trợ lưu khoá trong keystore hoặc env var thay vì file plaintext nếu môi trường yêu cầu.
+- Messages not reaching handlers:
+  - Verify `msgHandlers` has the correct message type registered.
+  - Check whether `msgChan` is blocked (consumer slow) and consider increasing its capacity or improving consumer throughput.
+
+- Discovery yields no peers:
+  - Check bootstrap peers configuration and Discovery logs (DHT bootstrap, mDNS availability).
+
+## Suggested improvements
+
+- Expose the initialization state of child components: if a component (e.g., Discovery) fails to initialize, expose that status through `P2PHost` so callers can make informed decisions.
+- Backpressure handling: instead of blocking when sending into `msgChan`, use non-blocking sends with retry/backoff, or provide metrics and a circuit-breaker to handle overload.
+- Make `msgChan` size and stream timeouts configurable.
+- Secure key storage: support storing the private key in a keystore or environment variable instead of a plaintext file when the deployment requires it.
 
 ---
+

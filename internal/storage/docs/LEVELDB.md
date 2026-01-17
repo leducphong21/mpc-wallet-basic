@@ -1,177 +1,156 @@
-# LevelDB — Tổng quan và lý do chọn
+# LevelDB — Overview and why we chose it
 
-Tài liệu này trình bày tóm tắt về LevelDB: vì sao dự án có thể chọn LevelDB, các đặc tính kỹ thuật chính, những nền tảng/ứng dụng thực tế đang dùng LevelDB trong production, so sánh ngắn với các lưu trữ thay thế, và một số best-practice khi vận hành. Viết bằng tiếng Việt.
+This document summarizes LevelDB: why this project may choose LevelDB, its main technical characteristics, production projects that use LevelDB, a short comparison with alternative storage engines, and some best practices for operating LevelDB in production. The original document was written in Vietnamese and this file is the English translation.
 
-Mục lục
-- Tổng quan nhanh
-- Vì sao chọn LevelDB cho ứng dụng node (lý do kỹ thuật)
-- Tính năng chính và giới hạn
-- Một số nền tảng/ứng dụng thực tế dùng LevelDB ở production
-- So sánh ngắn vs những engine phổ biến khác
-- Best practices khi sử dụng LevelDB trong production
-- Ví dụ sử dụng LevelDB trong Go
-- Kết luận ngắn
-
----
-
-Tổng quan nhanh
-
-LevelDB là một thư viện kho khóa-giá trị nhúng (embedded key-value store) được phát triển bởi Google. Nó sử dụng cấu trúc dữ liệu LSM-tree, tập trung tối ưu cho throughput ghi cao và đọc tuần tự/phần tử theo key. LevelDB bản gốc viết bằng C++; có nhiều binding/port cho các ngôn ngữ khác (trong Go thường dùng `github.com/syndtr/goleveldb/leveldb`).
+Table of contents
+- Quick overview
+- Why choose LevelDB for a node application (technical reasons)
+- Key features and limitations
+- Production projects using LevelDB
+- Short comparison with other popular engines
+- Best practices for using LevelDB in production
+- Example usage in Go
+- Short conclusion
 
 ---
 
-Vì sao chọn LevelDB cho ứng dụng node
+Quick overview
 
-1) Nhẹ, nhúng và dễ tích hợp
-- LevelDB là thư viện nhúng hoạt động trong cùng tiến trình (process). Không cần chạy service DB riêng, điều này đơn giản hoá deployment cho node cục bộ.
-
-2) Hiệu năng tốt cho mô hình read/write của node
-- LSM-tree mang lại hiệu năng ghi tốt (append-heavy workloads), phù hợp cho các trường hợp ghi liên tục metadata, log, index nhỏ.
-- Hỗ trợ iterator/prefix-scan rất thuận tiện khi lưu cấu trúc key có tiền tố (ví dụ `wallet:`, `session:`) — pattern hay gặp trong các node blockchain/MPC.
-
-3) API đơn giản, tính nguyên tử cho batch writes
-- LevelDB cung cấp API đơn giản (Put/Get/Delete/Iterator) và hỗ trợ batch write (atomic writes cho nhiều thao tác), phù hợp cho giữ nhất quán nhỏ lẻ trong local DB.
-
-4) Ổn định & phổ biến
-- LevelDB có lịch sử phát triển lâu và nhiều dự án lớn đã dùng — giúp tăng độ tin cậy khi triển khai vào production.
-
-5) Có thư viện mature cho Go
-- `goleveldb` (github.com/syndtr/goleveldb/leveldb) là implementation phổ biến cho Go, sử dụng API tương tự và được dùng rộng rãi.
+LevelDB is an embedded key-value store library developed by Google. It uses an LSM-tree data structure optimized for high write throughput and efficient sequential/key-based reads. The original LevelDB is implemented in C++; for Go the common port is `github.com/syndtr/goleveldb/leveldb`.
 
 ---
 
-Tính năng chính và giới hạn
+Why choose LevelDB for a node application
 
-Tính năng chính
-- LSM-tree backend — tối ưu cho ghi nhanh.
-- Iterators và BytesPrefix scans — thuận tiện cho lưu dữ liệu theo tiền tố.
+1) Lightweight, embedded and easy to integrate
+- LevelDB runs in-process as an embedded library. You don't need a separate DB server process, which simplifies deployment for local node binaries.
+
+2) Good performance for node read/write patterns
+- The LSM-tree design provides good write performance for append-heavy workloads, which fits workloads that continuously append metadata, logs, or small indexes.
+- Iterators and prefix scans are convenient when storing key namespaces using prefixes (for example `wallet:`, `session:`) — a common pattern in blockchain and MPC nodes.
+
+3) Simple API and atomic batch writes
+- LevelDB exposes a simple API (Put/Get/Delete/Iterator) and supports batch writes (atomic multi-operation batches), which helps keep local updates consistent.
+
+4) Stable and widely used
+- LevelDB has a long history and many projects use it in production — this increases confidence when deploying it in production systems.
+
+5) Mature Go library
+- `goleveldb` (github.com/syndtr/goleveldb/leveldb) is a widely-used Go implementation/port that provides the common LevelDB API.
+
+---
+
+Key features and limitations
+
+Main features
+- LSM-tree backend — optimized for fast writes.
+- Iterators and BytesPrefix scans — convenient for prefix-based data layouts.
 - Batch atomic writes.
-- Nhẹ, nhúng, không cần service daemon.
+- Lightweight, embedded (no daemon needed).
 
-Giới hạn / lưu ý
-- LevelDB là embedded single-process: không hỗ trợ nhiều tiến trình cùng mở cùng một DB (exclusive access). Multi-process access sẽ corrupt DB.
-- Không có encryption mặc định; nếu cần mã hoá dữ liệu thì phải mã hoá ở layer ứng dụng hoặc dùng filesystem encrypted volume.
-- Không có replication hay clustering built-in — cần tầng mạng/replication riêng nếu muốn phân tán.
-- Write amplification và chi phí compaction (LSM compaction) — cần giám sát I/O và cấu hình nếu workload lớn.
-- Tùy biến/tuỳ chỉnh thấp so với RocksDB (một fork cải tiến dựa trên LevelDB của Facebook) — RocksDB có nhiều option tuning hơn.
+Limitations / caveats
+- Single-process access: LevelDB is an embedded, single-process store and does not support multiple processes opening the same DB concurrently (exclusive access is required). Multi-process access can corrupt the DB.
+- No built-in encryption: if you need encryption at rest, you must encrypt at the application layer or use an encrypted filesystem/volume.
+- No built-in replication or clustering — distributed features must be implemented at a higher layer if desired.
+- Write amplification and compaction costs (LSM compaction) — monitor I/O and tune when the workload is heavy.
+- Less tuning surface than RocksDB — RocksDB (a production-hardened fork of LevelDB) exposes many more tuning options.
 
 ---
 
-Một số nền tảng/ứng dụng thực tế dùng LevelDB trong production
+Production projects using LevelDB
 
-Dưới đây là vài ví dụ nổi bật (dùng LevelDB hoặc bản port) — các dự án này dùng LevelDB để lưu trữ trạng thái, index hoặc metadata:
+Here are several notable projects (or components within projects) that use LevelDB or LevelDB-like backends in production to store state, indexes, or metadata:
 
 - Geth (go-ethereum)
-  - Geth (client Ethereum viết bằng Go) dùng LevelDB (goleveldb) làm storage mặc định cho blockchain state và dữ liệu chain (chain database). Việc dùng LevelDB giúp geth có footprint nhỏ, không cần DB server riêng.
+  - Geth uses LevelDB (via goleveldb) as the default storage for blockchain state and chain data. Using LevelDB keeps Geth's footprint small and avoids a separate DB service.
 
 - Hyperledger Fabric
-  - Hyperledger Fabric cung cấp hai lựa chọn state database: LevelDB (mặc định, nhúng) và CouchDB (tùy chọn cho truy vấn rich queries). Nhiều deployment Fabric sử dụng LevelDB để đơn giản và nhẹ.
+  - Fabric offers LevelDB (embedded) as the default state database option (with CouchDB as an alternative for rich queries). Many Fabric deployments choose LevelDB for simplicity and light weight.
 
 - Chromium / Google Chrome
-  - Chromium/Chrome dùng LevelDB nội bộ cho một số storage components (ví dụ IndexedDB, quota database) trong trình duyệt — minh chứng cho sự ổn định và hiệu năng của LevelDB trong môi trường production lớn.
+  - Chromium/Chrome use LevelDB internally for some browser storage components (for example IndexedDB backing stores), which demonstrates LevelDB's stability and performance at large scale.
 
-- Bitcoin Core (một số thành phần)
-  - Bitcoin Core đã sử dụng LevelDB cho một số chỉ mục/thu thập metadata (ví dụ chainstate index) trong các phiên bản lịch sử; tùy cấu hình, một số node/ứng dụng tiền mã hoá vẫn vận hành với LevelDB cho dữ liệu cục bộ.
+- Bitcoin Core (some components)
+  - Historically some Bitcoin Core components used LevelDB for indices or local metadata. Depending on configuration and component, LevelDB has been used in parts of the Bitcoin ecosystem.
 
-- IPFS / go-datastore-leveldb (một số components)
-  - Trong hệ sinh thái IPFS có module `go-datastore-leveldb` (leveldb backend cho datastores) được sử dụng ở một vài thành phần/ứng dụng nơi cần datastore nhúng.
+- IPFS / go-datastore-leveldb
+  - The IPFS ecosystem includes `go-datastore-leveldb` (a LevelDB-backed datastore abstraction) used in some components where an embedded datastore is appropriate.
 
-Lưu ý: nhiều dự án lớn có thể cung cấp tùy chọn dùng RocksDB (fork nhiều tính năng) hoặc các backend khác; tuỳ yêu cầu performance và tính năng mà họ chọn backend phù hợp.
+Note: many large projects provide options for RocksDB or other backends; the choice depends on workload and required features.
 
 ---
 
-So sánh ngắn với các engine phổ biến khác
+Short comparison with other popular engines
 
 - LevelDB vs RocksDB
-  - RocksDB là fork của LevelDB do Facebook phát triển, tối ưu và bổ sung nhiều tuỳ chọn với workload cao (threaded compaction, tunables, column families, thông lượng tốt hơn cho data lớn). Nếu cần throughput cực lớn và tuning sâu, RocksDB thường được chọn.
+  - RocksDB is a fork of LevelDB developed by Facebook that adds many production features and tuning knobs (threaded compaction, column families, more tunables). RocksDB is a better candidate when you need extreme throughput, fine-grained tuning, or very large datasets.
 
 - LevelDB vs BadgerDB
-  - Badger (Dgraph) là storage viết bằng Go, dùng LSM/ValueLog, có trade-off khác về garbage collection, phù hợp cho workloads Go-native; Badger tránh sử dụng cgo, có API thân thiện với Go.
+  - Badger (by Dgraph) is a Go-native key-value store that uses an LSM-like design with a value log. Badger avoids cgo and is designed for Go workloads; it has different trade-offs around GC, compaction, and performance.
 
 - LevelDB vs BoltDB / bbolt
-  - BoltDB (bbolt) là engine B+tree, phù hợp cho truy vấn acđoc-số lượng nhỏ và workloads ổn định; không phù hợp cho write-heavy workloads như LSM.
+  - BoltDB (and its maintained fork bbolt) is a B+tree-based embedded database. It is suitable for workloads with many small reads and fewer writes; it's not optimized for write-heavy workloads compared to LSM-based engines.
 
-Kết luận nhanh: LevelDB hợp lý khi cần datastore nhúng, nhẹ, hiệu năng ghi tốt và API đơn giản; RocksDB/Badger phù hợp nếu bạn cần tuning sâu hoặc hiệu năng ở quy mô lớn.
+Quick conclusion: LevelDB is a good choice for an embedded, lightweight store with solid write performance and a small operational footprint; RocksDB or Badger may be preferable for heavy workloads or when more tuning options are required.
 
 ---
 
-Best practices khi sử dụng LevelDB trong production
+Best practices when using LevelDB in production
 
-1) Thiết kế key phù hợp
-- Sử dụng tiền tố (prefix) cho các nhóm dữ liệu (ví dụ `wallet:<id>`, `session:<id>`) để dễ dàng scan bằng iterator BytesPrefix.
+1) Design keys with prefixes
+- Use prefixes to namespace keys (for example `wallet:<id>`, `session:<id>`) so you can iterate and scan groups with `BytesPrefix` iterators.
 
-2) Dùng Batch cho nhiều thao tác
-- Nếu cần cập nhật nhiều key cùng lúc (ví dụ lưu metadata + index), dùng batch để đảm bảo atomicity và giảm I/O.
+2) Use Batch for multi-key updates
+- When updating multiple keys together (for example saving metadata and index entries), use batch writes to ensure atomicity and reduce I/O.
 
-3) Tránh lưu giá trị quá lớn
-- LevelDB phù hợp cho giá trị kích thước từ vài bytes tới vài KB; đối với giá trị lớn (MB), nên lưu file ngoài và chỉ lưu reference hoặc dùng object storage.
+3) Avoid storing very large values
+- LevelDB is best for values ranging from a few bytes to a few KB. For multi-MB objects, store the object externally (file or object storage) and keep a reference in LevelDB.
 
 4) Backup & restore
-- Để backup an toàn: dừng tiến trình mở DB trước khi sao chép file DB, hoặc sử dụng snapshot/copy API nếu có wrapper hỗ trợ. Sao chép file DB khi DB đang mở có thể gây corrupt.
+- To safely backup a LevelDB instance, stop the process that has the DB open before copying DB files, or use a snapshot/copy API provided by a wrapper. Copying DB files while the DB is open can corrupt the backup.
 
-5) Mã hoá dữ liệu nhạy cảm
-- LevelDB không mã hoá dữ liệu mặc định — nếu lưu dữ liệu nhạy cảm (keyshares, private keys), mã hoá ở layer ứng dụng hoặc lưu keyshare dưới dạng file mã hoá (như `KeyShareRepository`).
+5) Encrypt sensitive data
+- LevelDB does not provide encryption by default — if you store sensitive data (keyshares, private keys), encrypt at the application layer or use encrypted volumes. Consider the repository's `KeyShareRepository` pattern for storing key material securely.
 
-6) Giám sát tài nguyên
-- LSM compaction có thể tạo spike I/O; cần giám sát disk I/O, latency và thiết lập alert.
+6) Monitor resources
+- LSM compaction can cause I/O spikes; monitor disk I/O, latency and set alerts on abnormal behavior.
 
 7) Tuning & alternatives
-- Với workload lớn (TB dữ liệu hoặc write-heavy), cân nhắc RocksDB hoặc đưa thêm cache/partitioning.
+- For very large datasets (TB) or very write-heavy workloads, consider RocksDB or other alternatives and consider adding caching or partitioning.
 
-8) Quyền file & folder
-- Trên production, thư mục DB nên có quyền chặt chẽ (chỉ user ứng dụng), và các file backup cần bảo mật.
+8) File and folder permissions
+- On production systems, restrict DB folder permissions to the application user and secure any backup files.
 
 ---
 
-Ví dụ sử dụng LevelDB trong Go
+Example usage in Go
 
-Dưới đây là ví dụ ngắn dùng `github.com/syndtr/goleveldb/leveldb` (pattern tương tự module `internal/storage` trong repo):
+Below is a short pseudo-code example (illustrative only) showing common operations with `github.com/syndtr/goleveldb/leveldb`:
 
-```go
-import (
-    "fmt"
-    "github.com/syndtr/goleveldb/leveldb"
-    "github.com/syndtr/goleveldb/leveldb/util"
-)
+- Open DB:
+  - db, err := leveldb.OpenFile("./data/mpc.db", nil)
 
-func example() error {
-    db, err := leveldb.OpenFile("./data/mpc.db", nil)
-    if err != nil {
-        return err
-    }
-    defer db.Close()
+- Put / Get:
+  - db.Put([]byte("wallet:w1"), []byte("{...json...}"), nil)
+  - data, err := db.Get([]byte("wallet:w1"), nil)
 
-    // Put/Get
-    if err := db.Put([]byte("wallet:w1"), []byte("{...json...}"), nil); err != nil {
-        return err
-    }
-    data, err := db.Get([]byte("wallet:w1"), nil)
-    if err != nil {
-        return err
-    }
-    fmt.Println(string(data))
+- Iterator by prefix:
+  - iter := db.NewIterator(util.BytesPrefix([]byte("wallet:")), nil)
+  - for iter.Next() { key := iter.Key(); val := iter.Value(); /* use key/val */ }
+  - iter.Release()
 
-    // Iterator by prefix
-    iter := db.NewIterator(util.BytesPrefix([]byte("wallet:")), nil)
-    for iter.Next() {
-        key := iter.Key()
-        val := iter.Value()
-        fmt.Printf("key=%s valLen=%d\n", string(key), len(val))
-    }
-    iter.Release()
+- Batch:
+  - batch := new(leveldb.Batch)
+  - batch.Put([]byte("k1"), []byte("v1"))
+  - batch.Delete([]byte("k2"))
+  - db.Write(batch, nil)
 
-    // Batch
-    batch := new(leveldb.Batch)
-    batch.Put([]byte("k1"), []byte("v1"))
-    batch.Delete([]byte("k2"))
-    if err := db.Write(batch, nil); err != nil {
-        return err
-    }
+Suggestion when implementing: in Go, wrap the LevelDB client (as the repo does) to add locking, JSON helpers, and batch abstractions.
 
-    return nil
-}
-```
+---
 
-Gợi ý khi triển khai: trong Go thường build wrapper (như `Storage` trong repo) để thêm locking, JSON helpers và batch abstraction.
+Conclusion
+
+LevelDB is a pragmatic choice for embedded node storage when you want a lightweight, high-write-performance local data store with a simple API. For heavier workloads or advanced tuning, consider RocksDB or other alternatives.
 
 ---

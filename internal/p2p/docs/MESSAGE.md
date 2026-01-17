@@ -1,170 +1,172 @@
-# Tài liệu: internal/p2p/message.go
+# Document: internal/p2p/message.go
 
-Tài liệu này mô tả chi tiết file `internal/p2p/message.go` — trách nhiệm, cấu trúc, API, cách dùng, và những lưu ý vận hành. Viết bằng tiếng Việt.
+This document describes `internal/p2p/message.go` in detail — responsibilities, structure, API, usage patterns, and operational notes. It is an English translation of the original Vietnamese file.
 
-## Tổng quan
+## Overview
 
-`message.go` chứa bộ quản lý thông điệp P2P cho node. Nhiệm vụ chính:
-- Quản lý các phiên (session) cho các protocol TSS (keygen, sign, resharing).
-- Định tuyến thông điệp đến handler phiên tương ứng.
-- Cung cấp API để gửi thông điệp tới toàn bộ party, hoặc tới một party cụ thể.
-- Xử lý một số loại tin nhắn cơ bản như node_info và ping.
+`message.go` contains the P2P message manager used by the node. Its main responsibilities are:
+- Manage per-session message handlers for TSS protocols (keygen, sign, resharing).
+- Route incoming messages to the correct session handler.
+- Provide APIs to send messages to all parties or to a specific party.
+- Handle a few basic utility message types (node_info, ping/pong).
 
-File sử dụng `P2PHost` (đại diện host/libp2p trong code) để đăng ký handler và gửi/broadcast message.
+The file integrates with `P2PHost` to register handlers and to perform sending/broadcasting.
 
-## Các hằng số chính
+## Key constants
 
-- TopicTSSKeygen, TopicTSSSign, TopicTSSResharing: các topic TSS (không dùng trực tiếp trong MessageManager nhưng là chuẩn chủ đề trong hệ thống).
-- MsgType...: các loại message (keygen, sign, node_info, ping, pong, ...).
+- `TopicTSSKeygen`, `TopicTSSSign`, `TopicTSSResharing`: TSS topics (used as conventions across the system).
+- `MsgType...`: message type constants (keygen rounds, sign rounds, node_info, ping, pong, etc.).
 
-## Struct chính
+## Main structs
 
 - MessageManager
-  - host *P2PHost: tham chiếu tới P2P host để gửi/đăng ký handler.
-  - ctx context.Context, cancel context.CancelFunc: quản lý vòng đời.
-  - sessions map[string]*SessionMessageHandler: map lưu handler cho từng sessionID.
-  - sessionMu sync.RWMutex: bảo vệ truy cập sessions.
-  - log *logrus.Entry: logger.
+  - `host *P2PHost` — reference to the host used to send and register handlers.
+  - `ctx context.Context`, `cancel context.CancelFunc` — lifecycle context.
+  - `sessions map[string]*SessionMessageHandler` — map of session handlers keyed by sessionID.
+  - `sessionMu sync.RWMutex` — protects access to `sessions`.
+  - `log *logrus.Entry` — logger.
 
 - SessionMessageHandler
-  - SessionID string
-  - Type string: loại session (ví dụ "keygen"/"sign").
-  - MsgChan chan *types.P2PMessage: kênh buffered (kích thước 100) để nhận message của session.
-  - Done chan struct{}: kênh dùng để báo đóng/thoát cho handler.
+  - `SessionID string`
+  - `Type string` — session type (e.g., "keygen" or "sign").
+  - `MsgChan chan *types.P2PMessage` — buffered channel (size 100) to receive session messages.
+  - `Done chan struct{}` — channel used to signal session shutdown.
 
-## Hàm khởi tạo và lifecycle
+## Constructor and lifecycle
 
-- NewMessageManager(host *P2PHost) *MessageManager
-  - Tạo context mới, map session, logger.
-  - Đăng ký handler cho các MsgType chính trên host (keygen, sign, node_info, ping, ...).
-  - Trả về MessageManager đã cấu hình.
+- `NewMessageManager(host *P2PHost) *MessageManager`
+  - Creates the manager, initializes context, the session map, and logger.
+  - Registers top-level handlers on the host (keygen/sign messages, node_info, ping, etc.).
+  - Returns the configured `MessageManager`.
 
-- Start() error
-  - Hiện tại chỉ khởi 1 goroutine `messageLoop()` (rỗng) và log bắt đầu.
+- `Start() error`
+  - Currently starts an optional `messageLoop()` goroutine (currently empty) and logs startup.
 
-- Stop() error
-  - Huỷ context, khóa sessionMu và đóng Done cho tất cả session (để các goroutine chờ thoát), sau đó trả về.
+- `Stop() error`
+  - Cancels the context, locks `sessionMu`, closes each session's `Done` channel (so any goroutines waiting exit), and returns.
 
-## Quản lý session
+## Session management
 
-- CreateSession(sessionID, sessionType string) *SessionMessageHandler
-  - Tạo handler mới với MsgChan buffer 100 và Done channel, lưu vào map.
-  - Log sự kiện tạo session.
+- `CreateSession(sessionID, sessionType string) *SessionMessageHandler`
+  - Creates a `SessionMessageHandler` with a `MsgChan` buffer of 100 and a `Done` channel, stores it in the `sessions` map, and logs the creation.
 
-- CloseSession(sessionID string)
-  - Nếu có handler, đóng Done và xóa khỏi map.
-  - Ghi log.
+- `CloseSession(sessionID string)`
+  - If a handler exists, closes `Done` and removes the handler from the map, then logs the event.
 
-- GetSession(sessionID string) (*SessionMessageHandler, bool)
-  - Trả về handler nếu tồn tại (thread-safe read lock).
+- `GetSession(sessionID string) (*SessionMessageHandler, bool)`
+  - Returns the handler if present (thread-safe read lock used).
 
-## Gửi thông điệp
+## Sending messages to sessions and peers
 
-- SendToSession(sessionID string, msg *types.P2PMessage) bool
-  - Lấy handler (RLock). Nếu không tồn tại trả false.
-  - Gửi message vào handler.MsgChan theo kiểu non-blocking với select:
-    - Nếu gửi được -> true
-    - Nếu handler.Done đóng -> false
-    - default -> channel đầy, log cảnh báo và trả false
-  - Ghi chú: non-blocking send tránh deadlock nhưng có thể drop thông điệp nếu handler xử lý chậm.
+- `SendToSession(sessionID string, msg *types.P2PMessage) bool`
+  - Looks up the session handler under a read lock; if not found returns false.
+  - Attempts a non-blocking send into `handler.MsgChan` using a `select`:
+    - If send succeeds, returns true.
+    - If `handler.Done` is closed, returns false.
+    - `default`: channel is full, the message is dropped, a warning is logged, and the function returns false.
+  - Note: non-blocking send avoids deadlocks but may drop messages if the session's consumer is slow.
 
-- BroadcastToParties(sessionID string, partyIDs []string, data []byte, round int) error
-  - Gọi BroadcastToPartiesWithType với MsgTypeKeygenRound mặc định.
+- `BroadcastToParties(sessionID string, partyIDs []string, data []byte, round int) error`
+  - Wrapper that calls `BroadcastToPartiesWithType` with a default message type (e.g., keygen round type).
 
-- BroadcastToPartiesWithType(sessionID string, partyIDs []string, data []byte, round int, msgType string) error
-  - Tạo `types.P2PMessage` với các trường: Type, SessionID, From (host.GetNodeID()), Round, Data, Timestamp (UnixNano).
-  - Gọi `host.BroadcastMessage(msg)` để gửi/broadcast.
+- `BroadcastToPartiesWithType(sessionID string, partyIDs []string, data []byte, round int, msgType string) error`
+  - Builds a `types.P2PMessage` with fields: `Type`, `SessionID`, `From` (host.GetNodeID()), `Round`, `Data`, `Timestamp` (UnixNano).
+  - Calls `host.BroadcastMessage(msg)` to send/broadcast the message.
 
-- SendToParty(sessionID, targetPartyID string, data []byte, round int) error
-  - Gọi SendToPartyWithType với MsgTypeKeygenRound.
+- `SendToParty(sessionID, targetPartyID string, data []byte, round int) error`
+  - Wrapper that calls `SendToPartyWithType` using the default message type.
 
-- SendToPartyWithType(sessionID, targetPartyID string, data []byte, round int, msgType string) error
-  - Tạo message đặt `To: targetPartyID` và gọi `host.BroadcastMessage(msg)` (lưu ý: tên hàm `BroadcastMessage` nhưng vẫn dùng để gửi 1-to-1 — hành vi thực tế phụ thuộc `P2PHost`).
+- `SendToPartyWithType(sessionID, targetPartyID string, data []byte, round int, msgType string) error`
+  - Builds a message with `To: targetPartyID` and calls `host.BroadcastMessage(msg)`.
+  - Note: `BroadcastMessage` may internally route one-to-one when `To` is set — check `P2PHost` implementation.
 
-Ghi chú: Việc dùng `BroadcastMessage` cho gửi tới 1 peer có thể là wrapper trong `P2PHost` để route tới peer nếu `To` được đặt; đọc cài đặt `P2PHost` để chắc.
+Notes: Some host implementations use the `To` field to route a message to a single peer even when using the broadcast API; confirm the host behavior before relying on it.
 
-## Xử lý message đến (handlers)
+## Incoming message handlers (registered on the host)
 
-Các handler đăng ký tại `NewMessageManager`:
-- handleKeygenMessage, handleSignMessage: chuyển tiếp (`routeToSession`) tới session dựa trên SessionID.
-- handleNodeInfoMessage: giải mã JSON sang `types.NodeInfo` và log debug.
-- handlePingMessage: tạo message Pong (MsgTypePong) với To=msg.From và gửi lại bằng `host.BroadcastMessage`.
+Handlers are registered during `NewMessageManager` and include:
+- `handleKeygenMessage`, `handleSignMessage`: forward the message to a session using `routeToSession`.
+- `handleNodeInfoMessage`: unmarshal JSON into `types.NodeInfo` and log at debug level.
+- `handlePingMessage`: respond with a `MsgTypePong` message addressed to the original sender using `host.BroadcastMessage`.
 
-- routeToSession(msg *types.P2PMessage) error
-  - Nếu msg.SessionID rỗng: log warn và bỏ qua.
-  - Gọi SendToSession; nếu false log debug rằng session không tồn tại hoặc đã đóng.
+- `routeToSession(msg *types.P2PMessage) error`
+  - If `msg.SessionID` is empty: logs a warning and ignores the message.
+  - Calls `SendToSession`; if it returns false, logs a debug message indicating the session does not exist or is closed.
 
-## Nhận message trong SessionMessageHandler
+## Receiving messages in a SessionMessageHandler
 
-- WaitForMessages(timeout time.Duration) []*types.P2PMessage
-  - Ghi nhận tất cả message từ MsgChan cho đến khi timeout hoặc handler.Done được đóng.
-  - Trả về slice các message thu được.
+- `WaitForMessages(timeout time.Duration) []*types.P2PMessage`
+  - Collects all messages available on `MsgChan` until the timeout expires or `Done` is closed. Returns a slice with the collected messages.
 
-- ReceiveMessage(timeout time.Duration) (*types.P2PMessage, bool)
-  - Chờ 1 message với timeout hoặc Done. Trả về (msg, true) nếu nhận được, hoặc (nil, false) nếu timeout/Done.
+- `ReceiveMessage(timeout time.Duration) (*types.P2PMessage, bool)`
+  - Waits for a single message until timeout or `Done`. Returns `(msg, true)` if a message was received, or `(nil, false)` on timeout or when the session is closed.
 
-## Lưu ý concurrency và lifecycle
+Both functions use `time.NewTimer` and ensure the timer is stopped to avoid leaks.
 
-- `sessions` được bảo vệ bởi `sessionMu` (RWMutex) cho phép đọc nhiều và ghi đơn.
-- `MsgChan` của session có buffer 100 — nếu handler xử lý chậm hơn tốc độ nhận message, channel sẽ đầy và các gửi mới sẽ bị drop (với cảnh báo log). Cân nhắc tăng buffer hoặc xử lý backpressure.
-- Đóng `Done` được dùng như tín hiệu thoát cho goroutine chờ Receive/Wait; khi đóng Done, các cuộc chờ trên Receive/Wait kết thúc.
-- `Stop()` đóng Done cho mọi session nhưng không đóng `MsgChan` — điều này tránh panic nếu có goroutine đang gửi vào kênh sau khi đóng, nhưng yêu cầu client phải xử lý khi không còn session tồn tại.
-- `messageLoop()` hiện tại rỗng — có thể dùng để xử lý global tasks, nhưng hiện không làm gì.
+## Concurrency and lifecycle notes
 
-## Vấn đề tiềm ẩn / edge cases
+- `sessions` is protected by `sessionMu` (an RWMutex) to permit concurrent readers and single-writer updates.
+- `MsgChan` is buffered (100). If session handlers process messages slower than arrival rate, the buffer fills and further `SendToSession` calls will drop messages with a logged warning. Consider increasing the buffer or implementing backpressure.
+- `Done` is used as the canonical shutdown signal for a session. When `Done` is closed, `ReceiveMessage` and `WaitForMessages` return promptly.
+- `Stop()` closes each session's `Done` but does not close `MsgChan` to avoid panics from concurrent senders. This pattern requires senders to respect `Done` and avoid sending after observing session closure.
+- `messageLoop()` is a placeholder for global message management (retransmits, cleanup), currently unused.
 
-- Drop messages: vì SendToSession là non-blocking, thông điệp có thể bị mất nếu handler không đọc kịp.
-- Goroutine leak: nếu caller tạo session nhưng không gọi CloseSession, các goroutine chờ trên Done/MsgChan có thể tồn tại lâu.
-- Race khi đóng kênh: code đóng `Done` (chứ không đóng `MsgChan`), tránh panic cho người gửi; tuy nhiên nếu bạn muốn đóng MsgChan, cần đồng bộ đóng cẩn thận.
-- Thời gian chờ (timeout): ReceiveMessage/WaitForMessages dùng time.NewTimer; đảm bảo timer.Stop() được gọi để tránh leak timer.
+## Potential issues and edge cases
 
-## Ví dụ sử dụng (mẫu)
+- Dropped messages: because `SendToSession` is non-blocking, handlers may lose messages if they cannot consume quickly enough.
+- Goroutine leaks: if a client creates sessions but never calls `CloseSession`, goroutines waiting on `Done` or `MsgChan` may live longer than intended.
+- Channel close races: the code uses `Done` as the shutdown signal and avoids closing `MsgChan` directly to prevent send-to-closed-channel panics. If you need to close `MsgChan`, ensure no concurrent senders remain and synchronize closures carefully.
+- Timer cleanup: ensure `timer.Stop()` is called in `ReceiveMessage` / `WaitForMessages` to avoid timer resource leaks.
 
-1) Khởi tạo MessageManager và session:
+## Examples
 
-```go
-mm := NewMessageManager(host)
+1) Initialize MessageManager and a session:
+
+```
+# Pseudo-code (illustrative only)
+mm = NewMessageManager(host)
 mm.Start()
 
-session := mm.CreateSession("session-1", "keygen")
+session = mm.CreateSession("session-1", "keygen")
 
-// goroutine xử lý message của session
-go func() {
+# Goroutine that processes messages for the session
+go {
     for {
-        msg, ok := session.ReceiveMessage(30 * time.Second)
+        msg, ok = session.ReceiveMessage(30 * time.Second)
         if !ok {
-            // timeout hoặc session closed
+            # timeout or session closed
             return
         }
-        // xử lý msg
+        # process msg
     }
-}()
+}
 
-// gửi message tới session từ bên ngoài
-p2pMsg := &types.P2PMessage{SessionID: "session-1", Type: MsgTypeKeygenRound, From: "me", Data: []byte("...")}
+# Send a message to the session
+p2pMsg = &types.P2PMessage{SessionID: "session-1", Type: MsgTypeKeygenRound, From: "me", Data: []byte("...")}
 mm.SendToSession("session-1", p2pMsg)
 
-// đóng session khi xong
+# Close session and stop manager
 mm.CloseSession("session-1")
 mm.Stop()
 ```
 
-2) Broadcast tới các party (từ trong protocol):
+2) Broadcast to parties (from within a protocol):
 
-```go
-err := mm.BroadcastToParties("session-1", []string{"p1", "p2"}, payload, 1)
+```
+# Pseudo-code (illustrative only)
+err = mm.BroadcastToParties("session-1", ["p1", "p2"], payload, 1)
 if err != nil {
-    // xử lý lỗi
+    # handle error
 }
 ```
 
-## Gợi ý cải tiến
+## Suggested improvements
 
-- Backpressure: thay vì non-blocking send và drop message, có thể dùng select với timeout hoặc queue trung gian có retry để tránh mất thông điệp quan trọng.
-- messageLoop: tận dụng để xử lý global events, retransmit, garbage collection cho sessions lâu không hoạt động.
-- Metrics: thêm counters cho message dropped, message received, sessions active.
-- Tests: viết unit test mock `P2PHost` để verify `BroadcastToParties`, `SendToParty`, và `routeToSession`.
-- Graceful shutdown: khi Stop() gọi, cân nhắc chờ một thời gian để session xử lý message đang tồn đọng trước khi force-close.
-- Validation message: kiểm tra trường `To`/`From`/`SessionID` trước khi gửi/route.
+- Backpressure: instead of dropping messages on a full channel, consider using a `select` with a short timeout or an intermediate bounded queue with retry attempts to reduce message loss.
+- Use `messageLoop()` to implement global tasks such as retransmit, garbage collection for inactive sessions, or periodic health checks.
+- Metrics: add counters for dropped messages, received messages, and active sessions.
+- Tests: add unit tests that mock `P2PHost` to verify `BroadcastToParties`, `SendToParty`, and `routeToSession` behavior.
+- Graceful shutdown: when `Stop()` is called, consider waiting a short grace period for sessions to process incoming messages before force-closing.
+- Message validation: validate `To`/`From`/`SessionID` fields before sending or routing messages.
 
 ---

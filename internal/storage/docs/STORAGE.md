@@ -1,199 +1,209 @@
-# Tài liệu module `internal/storage`
+# Module documentation: internal/storage
 
-Tài liệu này mô tả kiến trúc, API, cách dùng và lưu ý vận hành của module `internal/storage` trong dự án `mpc-core`.
-Ngôn ngữ: Tiếng Việt.
+This document describes the architecture, APIs, usage patterns, and operational notes for the `internal/storage` module in the `mpc-core` project.
 
-Mục lục
-- Tổng quan
-- Cấu trúc thư mục & file chính
-- Storage (LevelDB) — API chi tiết
-- Repository (Wallet/Session/KeyShare) — API & hành vi
-- Cách sử dụng (ví dụ code)
-- Bảo mật & mã hoá (KeyShare)
-- Backup, migration và restore
-- Concurrency, performance và lỗi thường gặp
-- Testing & gợi ý cải tiến
+Language: English (translation of the original Vietnamese document).
 
----
-
-1. Tổng quan
-
-Module `internal/storage` cung cấp lớp trừu tượng lưu trữ dựa trên LevelDB (thư viện `github.com/syndtr/goleveldb/leveldb`) và các repository chuyên biệt để thao tác dữ liệu ứng dụng:
-- `Storage` — wrapper cho LevelDB, cung cấp thao tác Put/Get/Delete, thao tác JSON, list theo prefix và batch.
-- `WalletRepository` — lưu/đọc metadata ví.
-- `SessionRepository` — lưu trạng thái phiên (session) của các protocol TSS.
-- `KeyShareRepository` — lưu trữ phân mảnh khóa (keyshare) mã hoá và metadata kèm backup file.
-
-Mục tiêu: đơn giản, nhẹ, phù hợp cho node chạy cục bộ; cung cấp API tiện dụng cho tầng ứng dụng.
+Table of contents
+- Overview
+- Directory structure & main files
+- Storage (LevelDB) — detailed API
+- Repositories (Wallet / Session / KeyShare) — API & behavior
+- Usage examples
+- Security & encryption (KeyShare)
+- Backup, migration and restore
+- Concurrency, performance and common errors
+- Testing & improvement suggestions
 
 ---
 
-2. Cấu trúc thư mục & file chính
+1. Overview
 
-- `internal/storage/leveldb.go` — định nghĩa `Storage` (mở DB, Put/Get/Delete, PutJSON/GetJSON, ListByPrefix, GetAllByPrefix, Batch API).
-- `internal/storage/wallet_repo.go` — `WalletRepository` (Save/Get/Delete/List/Exists/GetByAddress).
+The `internal/storage` module provides an abstraction layer over LevelDB (via `github.com/syndtr/goleveldb/leveldb`) and several domain-specific repositories to handle application data:
+
+- `Storage` — a wrapper around LevelDB that exposes Put/Get/Delete operations, JSON helpers, prefix-based listing, and a batch API.
+- `WalletRepository` — store/read wallet metadata.
+- `SessionRepository` — persist TSS protocol session state.
+- `KeyShareRepository` — store encrypted keyshare files and their metadata.
+
+Intent: keep storage lightweight and easy to use for a local node, while providing convenient APIs for higher-level application code.
+
+---
+
+2. Directory structure & main files
+
+- `internal/storage/leveldb.go` — defines `Storage` (open DB, Put/Get/Delete, PutJSON/GetJSON, ListByPrefix, GetAllByPrefix, Batch API).
+- `internal/storage/wallet_repo.go` — `WalletRepository` implementation (Save/Get/Delete/List/Exists/GetByAddress).
 - `internal/storage/session_repo.go` — `SessionRepository` (Save/Get/Delete, Update status/error, ListActiveSessions, ListSessionsByWallet, CleanupExpiredSessions).
-- `internal/storage/keyshare_repo.go` — `KeyShareRepository` (Save/Get/Delete/Has/List metadata) và các hàm mã hoá/decrypt.
+- `internal/storage/keyshare_repo.go` — `KeyShareRepository` (Save/Get/Delete/Has/List metadata) and encryption/decryption helpers.
 
-Các hằng số tiền tố khóa dùng để lưu trong LevelDB (định nghĩa trong leveldb.go):
+Common key prefixes used in LevelDB (defined in leveldb.go):
 - `PrefixWallet = "wallet:"`
 - `PrefixKeyShare = "keyshare:"`
 - `PrefixSession = "session:"`
-- `PrefixNode = "node:"`, `PrefixTx = "tx:"` (dự phòng)
+- `PrefixNode = "node:"`, `PrefixTx = "tx:"` (reserved)
 
 ---
 
-3. `Storage` (LevelDB) — API chi tiết
+3. `Storage` (LevelDB) — detailed API
 
-Khởi tạo:
-- NewStorage(dataDir string) (*Storage, error)
-  - Tạo thư mục `dataDir` nếu chưa có, mở file DB `mpc.db` trong thư mục đó.
-  - Trả về `*Storage` hoặc lỗi.
+Initialization:
+- `NewStorage(dataDir string) (*Storage, error)`
+  - Ensures the `dataDir` exists, opens a DB file (e.g. `mpc.db`) in that directory, and returns `*Storage` or an error.
 
-Cơ bản:
-- (s *Storage) Close() error
-- (s *Storage) Put(key string, value []byte) error
-- (s *Storage) Get(key string) ([]byte, error)
-- (s *Storage) Delete(key string) error
-- (s *Storage) Has(key string) (bool, error)
+Basic operations:
+- `(s *Storage) Close() error`
+- `(s *Storage) Put(key string, value []byte) error`
+- `(s *Storage) Get(key string) ([]byte, error)`
+- `(s *Storage) Delete(key string) error`
+- `(s *Storage) Has(key string) (bool, error)`
 
-JSON helper:
-- (s *Storage) PutJSON(key string, value interface{}) error — marshal JSON rồi Put.
-- (s *Storage) GetJSON(key string, value interface{}) error — Get rồi Unmarshal.
+JSON helpers:
+- `(s *Storage) PutJSON(key string, value interface{}) error` — marshal JSON then Put.
+- `(s *Storage) GetJSON(key string, value interface{}) error` — Get then unmarshal JSON into `value`.
 
-Listing & prefix:
-- (s *Storage) ListByPrefix(prefix string) ([]string, error) — trả về danh sách key.
-- (s *Storage) GetAllByPrefix(prefix string) (map[string][]byte, error) — trả về map key->value cho prefix.
+Listing & prefix operations:
+- `(s *Storage) ListByPrefix(prefix string) ([]string, error)` — returns a list of keys matching the prefix.
+- `(s *Storage) GetAllByPrefix(prefix string) (map[string][]byte, error)` — returns a map key->value for the prefix.
 
-Batch:
-- Batch struct: NewBatch(), (*Batch) Put(), Delete(), Write(), Reset() — hỗ trợ ghi nhiều thao tác atomically.
+Batch API:
+- Batch struct: `NewBatch()`, `(*Batch) Put()`, `Delete()`, `Write()`, `Reset()` — supports atomic multi-operation writes.
 
 Concurrency:
-- `Storage` sử dụng `sync.RWMutex` để đồng bộ các thao tác; Put/Delete/Write lấy Lock, Get/List/Has lấy RLock.
+- `Storage` uses a `sync.RWMutex` to synchronize operations: Put/Delete/Write take the write lock; Get/List/Has take the read lock.
 
-Lưu ý: methods trả nguyên byte slice; các repo cấp cao dùng PutJSON/GetJSON để thao tác cấu trúc Go.
+Note: methods operate on raw byte slices; higher-level repositories typically use `PutJSON`/`GetJSON` with Go structs.
 
 ---
 
-4. Repository (Wallet/Session/KeyShare)
+4. Repositories (Wallet / Session / KeyShare)
 
 4.1 WalletRepository
-- NewWalletRepository(storage *Storage)
-- SaveWallet(wallet *types.WalletInfo) error — cập nhật wallet.UpdatedAt và PutJSON với key `wallet:<ID>`.
-- GetWallet(walletID string) (*types.WalletInfo, error) — GetJSON, trả lỗi rõ ràng khi not found.
-- DeleteWallet(walletID string) error
-- ListWallets() ([]*types.WalletInfo, error) — quét tất cả key bắt đầu `wallet:` và unmarshal.
-- WalletExists(walletID string) (bool, error)
-- GetWalletByAddress(address string) (*types.WalletInfo, error) — duyệt danh sách ví để so sánh address (simple linear scan).
+- `NewWalletRepository(storage *Storage)`
+- `SaveWallet(wallet *types.WalletInfo) error` — updates `wallet.UpdatedAt` and stores JSON under `wallet:<ID>`.
+- `GetWallet(walletID string) (*types.WalletInfo, error)` — returns a clear "not found" error when missing.
+- `DeleteWallet(walletID string) error`
+- `ListWallets() ([]*types.WalletInfo, error)` — iterates all keys with prefix `wallet:` and unmarshals each entry.
+- `WalletExists(walletID string) (bool, error)`
+- `GetWalletByAddress(address string) (*types.WalletInfo, error)` — simple linear scan comparing addresses.
 
-Lưu ý: `GetWalletByAddress` có chi phí O(n); nếu cần truy vấn nhiều, cân nhắc index thêm mapping address->walletID.
+Note: `GetWalletByAddress` is O(n). If address lookups are frequent, add an index mapping address -> walletID.
 
 4.2 SessionRepository
-- NewSessionRepository(storage *Storage)
-- SaveSession(session *types.SessionState) error — cập nhật UpdatedAt, lưu key `session:<ID>`.
-- GetSession(sessionID string) (*types.SessionState, error)
-- DeleteSession(sessionID string) error
-- UpdateSessionStatus/UpdateSessionError — helper đọc/ghi trạng thái.
-- ListActiveSessions() ([]*types.SessionState, error) — chọn các session có Status == pending/running.
-- ListSessionsByWallet(walletID string) ([]*types.SessionState, error)
-- CleanupExpiredSessions(maxAge time.Duration) error — dùng Batch để xóa session completed/failed quá tuổi.
+- `NewSessionRepository(storage *Storage)`
+- `SaveSession(session *types.SessionState) error` — updates `UpdatedAt` and stores under `session:<ID>`.
+- `GetSession(sessionID string) (*types.SessionState, error)`
+- `DeleteSession(sessionID string) error`
+- `UpdateSessionStatus(sessionID, status string) error` and `UpdateSessionError(sessionID, err error) error` — helpers to update session state.
+- `ListActiveSessions() ([]*types.SessionState, error)` — returns sessions with Status in pending/running.
+- `ListSessionsByWallet(walletID string) ([]*types.SessionState, error)`
+- `CleanupExpiredSessions(maxAge time.Duration) error` — uses a Batch to remove completed/failed sessions older than `maxAge`.
 
 4.3 KeyShareRepository
-- NewKeyShareRepository(storage *Storage, keyShareDir string, encryptionPassword string) (*KeyShareRepository, error)
-  - Tạo thư mục `keyShareDir` với mode 0700.
-  - Tạo khóa mã hoá AES-256 từ `sha256(encryptionPassword)` sử dụng toàn bộ 32 byte.
-- SaveKeyShare(walletID, partyID string, localData *keygen.LocalPartySaveData) error
-  - Marshal localData JSON, encrypt bằng AES-GCM, ghi file `<walletID>_<partyID>.keyshare` (0600).
-  - Lưu metadata trong LevelDB với key `keyshare:<walletID>:<partyID>` chứa `types.KeyShare` (WalletID, PartyID, CreatedAt).
-- GetKeyShare(walletID, partyID string) (*keygen.LocalPartySaveData, error)
-  - Đọc file, decrypt, unmarshal JSON, trả về cấu trúc TSS local save data.
-- DeleteKeyShare(walletID, partyID string) error — xóa file và metadata DB.
-- HasKeyShare(walletID, partyID string) (bool, error)
-- GetKeyShareMeta, ListKeySharesByWallet
+- `NewKeyShareRepository(storage *Storage, keyShareDir string, encryptionPassword string) (*KeyShareRepository, error)`
+  - Creates `keyShareDir` with `0700` mode if not present.
+  - Derives an AES-256 key from `sha256(encryptionPassword)` (use the full 32 bytes).
 
-Mã hoá: AES-GCM (block cipher AES with GCM), khóa là SHA256(password).
-Nonce: tạo ngẫu nhiên theo `gcm.NonceSize()`; ciphertext lưu kèm nonce (nonce + sealed).
+- `SaveKeyShare(walletID, partyID string, localData *keygen.LocalPartySaveData) error`:
+  - Marshal `localData` to JSON, encrypt with AES-GCM, and write a file named `<walletID>_<partyID>.keyshare` with mode `0600`.
+  - Save metadata in LevelDB under `keyshare:<walletID>:<partyID>` containing a `types.KeyShare` struct (WalletID, PartyID, CreatedAt).
 
-Lưu ý quan trọng: mật khẩu mã hoá được truyền khi khởi tạo repo; nếu mật khẩu mất, keyshares không thể giải mã. Không lưu mật khẩu plaintext trong code/config.
+- `GetKeyShare(walletID, partyID string) (*keygen.LocalPartySaveData, error)`:
+  - Read the file, decrypt, unmarshal JSON and return the TSS `LocalPartySaveData`.
+
+- `DeleteKeyShare(walletID, partyID string) error` — removes the file and DB metadata.
+- `HasKeyShare(walletID, partyID string) (bool, error)`
+- `GetKeyShareMeta(walletID, partyID string) (*types.KeyShare, error)` and `ListKeySharesByWallet(walletID string)`.
+
+Encryption details:
+- AES-GCM is used for encryption; the key is derived as `SHA256(password)` (32 bytes).
+- The nonce should be randomly generated with `gcm.NonceSize()` and stored together with the ciphertext (e.g. `nonce || ciphertext`).
+
+Important note: the encryption password is required to decrypt keyshares. If the password is lost, stored keyshares become unreadable. Do not store the password in plaintext in code or a public repository.
 
 ---
 
-5. Cách sử dụng (ví dụ ngắn)
+5. Usage examples
 
-Ví dụ khởi tạo Storage và sử dụng WalletRepository:
+Short example showing how to initialize `Storage` and use `WalletRepository`:
 
-```go
+```
+# pseudo-code (illustrative only)
 s, err := storage.NewStorage("./data")
-if err != nil { /* xử lý */ }
+if err != nil { /* handle error */ }
 defer s.Close()
 
 walletRepo := storage.NewWalletRepository(s)
 wallet := &types.WalletInfo{ID: "w1", Address: "0xabc"}
-if err := walletRepo.SaveWallet(wallet); err != nil { /* xử lý */ }
+if err := walletRepo.SaveWallet(wallet); err != nil { /* handle error */ }
 
 w, err := walletRepo.GetWallet("w1")
 ```
 
-Ví dụ KeyShareRepository:
+Example for `KeyShareRepository`:
 
-```go
+```
+# pseudo-code (illustrative only)
 ksr, err := storage.NewKeyShareRepository(s, "./keystores", "strong-password")
-if err != nil { /* xử lý */ }
+if err != nil { /* handle error */ }
 
 err = ksr.SaveKeyShare("wallet1", "party1", localData)
-// đọc
+// read back
 ld, err := ksr.GetKeyShare("wallet1", "party1")
 ```
 
 ---
 
-6. Bảo mật & mã hoá
+6. Security & encryption
 
-- `KeyShareRepository` mã hoá file bằng AES-GCM; khóa lấy từ SHA256(password). Đảm bảo:
-  - Sử dụng mật khẩu đủ mạnh.
-  - Thực hiện quản lý mật khẩu an toàn (env var, secrets manager). Không commit mật khẩu.
-  - Thư mục keyShareDir được tạo với mode 0700; file keyshare với mode 0600.
-- LevelDB file (`mpc.db`) không được mã hoá mặc định. Nếu dữ liệu nhạy cảm cần mã hoá, xem xét:
-  - Mã hoá layer ứng dụng trước khi PutJSON (ví dụ mã hoá trường nhạy cảm) hoặc
-  - Sử dụng filesystem encrypted volume / OS keystore.
-
----
-
-7. Backup, migration và restore
-
-- Backup đơn giản: sao chép thư mục `dataDir` (chứa `mpc.db`) và `keyShareDir`.
-- Restore: dừng node, thay thế tệp DB và file keyshare, start lại.
-- Migrations: khi thay đổi schema JSON, đảm bảo versioning trong các struct `types.*` và viết tool chuyển đổi; SessionRepository có phương thức CleanupExpiredSessions hữu ích cho housekeeping.
+- `KeyShareRepository` encrypts keyshare files using AES-GCM; the encryption key is derived from `SHA256(password)`.
+  - Use a strong password and manage it securely (environment variables, secret manager). Do not commit passwords.
+  - Ensure `keyShareDir` is created with mode `0700` and keyshare files set to `0600`.
+- LevelDB (`mpc.db`) is not encrypted by default. For sensitive data consider:
+  - Encrypting sensitive fields at the application layer before storing via `PutJSON`, or
+  - Running the DB on an encrypted filesystem / volume.
 
 ---
 
-8. Concurrency, performance và lỗi thường gặp
+7. Backup, migration and restore
 
-- `Storage` dùng `sync.RWMutex` nên đồng bộ tốt cho truy vấn đồng thời; batch write lấy Lock toàn cục.
-- `ListByPrefix` và `GetAllByPrefix` sử dụng iterator — copy giá trị trước khi lưu nếu không muốn tham chiếu tới buffer nội bộ.
-- `GetWalletByAddress` và các hàm quét khác làm full-scan; không dùng index — giới hạn kích thước DB hoặc tạo index phụ nếu cần.
-- Lỗi thường gặp:
-  - `leveldb: not found` khi Get không tồn tại — repo chuyển thành lỗi có thông báo rõ ràng.
-  - Quyền file khi ghi keyshare hoặc tạo thư mục (kiểm tra quyền và owner).
+- Backup: copy the `dataDir` (contains `mpc.db`) and the `keyShareDir`.
+  - To create a safe backup, stop the process that holds the DB open before copying files or use a snapshot mechanism provided by a wrapper.
+- Restore: stop the node, replace the DB and keyshare files with the backup copies, then start the node.
+- Migrations: when the JSON schema changes, version your structs (in `types.*`) and provide migration tools to transform stored records. `SessionRepository.CleanupExpiredSessions` is useful for housekeeping.
 
 ---
 
-9. Testing & gợi ý cải tiến
+8. Concurrency, performance and common errors
 
-- Unit test:
-  - Mock `Storage` bằng LevelDB tạm thời (tmp dir) để test Save/Get/Delete/Batch.
-  - Test KeyShare encrypt/decrypt với password đúng/sai.
-- Cải tiến đề xuất:
-  - Thêm index map address->walletID để tra cứu nhanh `GetWalletByAddress`.
-  - Hỗ trợ mã hoá toàn bộ LevelDB (optionally) hoặc mã hoá trường nhạy cảm trước khi lưu.
-  - Thêm TTL cho keyshares hoặc auto-rotate encrypted backups.
-  - Thêm metrics (size of DB, number of keyshares) và health check API cho storage.
+- `Storage` uses `sync.RWMutex` and is safe for concurrent access from multiple goroutines inside the same process. Batch writes acquire the global write lock.
+- `ListByPrefix` and `GetAllByPrefix` use iterators — copy values before storing them in long-lived structures to avoid referencing internal buffers.
+- Scans such as `GetWalletByAddress` are full table scans and may be slow for large datasets — add indexes if necessary.
+
+Common errors and their causes:
+- `leveldb: not found` when Get fails — repositories should convert this to a clear "not found" error.
+- File permission errors when writing keyshare files or creating directories — check owner and mode.
+- Corruption from multiple processes opening the same DB — LevelDB requires exclusive access from a single process.
 
 ---
 
-10. Tài liệu tham khảo
+9. Testing & improvement suggestions
 
-- File nguồn: `internal/storage/leveldb.go`, `wallet_repo.go`, `session_repo.go`, `keyshare_repo.go`.
-- Thư viện: `github.com/syndtr/goleveldb/leveldb`, `crypto/aes`, `crypto/cipher`.
+Testing suggestions:
+- Use a temporary directory-backed LevelDB instance in unit tests to validate Save/Get/Delete/Batch semantics.
+- Test KeyShare encryption/decryption with correct and incorrect passwords.
+
+Suggested improvements:
+- Add an index mapping address -> walletID for fast `GetWalletByAddress` queries.
+- Optionally support full DB encryption or encrypt sensitive fields before storage.
+- Add TTL/expiry for keyshares or automated encrypted backups/rotation.
+- Expose storage metrics (DB size, keyshare count) and provide a health-check endpoint.
+
+---
+
+10. References
+
+- Source files: `internal/storage/leveldb.go`, `wallet_repo.go`, `session_repo.go`, `keyshare_repo.go`.
+- Libraries: `github.com/syndtr/goleveldb/leveldb`, `crypto/aes`, `crypto/cipher`.
 
 ---
