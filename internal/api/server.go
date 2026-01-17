@@ -97,6 +97,7 @@ func (s *Server) setupRoutes() {
 	// Register P2P routes (will be no-op if handlers not compiled in)
 	RegisterP2PRoutes(api, s)
 	RegisterNodeRoutes(api, s)
+	RegisterSignerRoutes(api, s)
 	// Register wallet routes the same way as p2p
 	RegisterWalletRoutes(api, s)
 	// Register keygen routes if present via hook
