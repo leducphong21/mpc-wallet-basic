@@ -11,7 +11,7 @@ p2p:
   bootstrap_peers:
     # Node 1 P2P address (update after starting node 1)
     # - "/ip4/127.0.0.1/tcp/4001/p2p/<peer_id>"
-    - "/ip4/127.0.0.1/tcp/4001/p2p/<peer_id>"
+    - "/ip4/127.0.0.1/tcp/4001/p2p/12D3KooWH3YAm1dgJbfy481vqQewYjtfJBa8SstKLYKEvfWPZWPE"
   max_peers: 50
   enable_relay: true
   pubsub_topic: "mpc-wallet"

@@ -13,6 +13,8 @@ import (
 
 	"github.com/leducphong21/mpc-core/internal/config"
 	"github.com/leducphong21/mpc-core/internal/storage"
+	"github.com/leducphong21/mpc-core/internal/tss"
+	"github.com/leducphong21/mpc-core/internal/wallet"
 )
 
 var (
@@ -109,12 +111,43 @@ func main() {
 	}
 	defer msgManager.Stop()
 
+	// Tạo repository phiên và keyshare
+	sessionRepo := storage.NewSessionRepository(st)
+	keyShareDir := filepath.Join(storageDir, cfg.Storage.KeyShareDir)
+
+	encryptionPassword := cfg.Node.ID
+	keyShareRepo, err := storage.NewKeyShareRepository(st, keyShareDir, encryptionPassword)
+	if err != nil {
+		log.WithError(err).Fatal("Failed to initialize keyshare repository")
+	}
+
+	// TSS managers
+	keygenMgr := tss.NewKeygenManager(msgManager, keyShareRepo, sessionRepo, walletRepo, cfg.Node.ID, time.Duration(cfg.TSS.KeygenTimeout)*time.Second)
+	signingMgr := tss.NewSigningManager(msgManager, keyShareRepo, sessionRepo, walletRepo, cfg.Node.ID, time.Duration(cfg.TSS.SignTimeout)*time.Second)
+	resharingMgr := tss.NewResharingManager(msgManager, keyShareRepo, sessionRepo, walletRepo, cfg.Node.ID, time.Duration(cfg.TSS.KeygenTimeout)*time.Second)
+
+	// Coordinator (optional - used for multi-node orchestration)
+	coordinator := tss.NewCoordinator(p2pHost, msgManager, keygenMgr, signingMgr, resharingMgr, cfg.Node.ID)
+	if err := coordinator.Start(); err != nil {
+		log.WithError(err).Fatal("Failed to start coordinator")
+	}
+	defer coordinator.Stop()
+
+	// Wallet manager - inject all dependencies
+	walletMgr := wallet.NewManager(walletRepo, keyShareRepo, sessionRepo, keygenMgr, signingMgr, resharingMgr, coordinator, cfg.Node.ID)
+
 	//Khơi động máy chủ API
 	apiServer := api.NewServer(&cfg.API)
 	// Inject the running P2P host so API handlers can use it
 	apiServer.SetP2PHost(p2pHost)
 	// Inject wallet repository so wallet endpoints work
 	apiServer.SetWalletRepo(walletRepo)
+	// Inject keygen manager and coordinator for API endpoints that need them
+	apiServer.SetKeygenManager(keygenMgr)
+	apiServer.SetCoordinator(coordinator)
+	// Inject wallet manager
+	apiServer.SetWalletManager(walletMgr)
+
 	if err := apiServer.Start(); err != nil {
 		log.WithError(err).Fatal("Failed to start API server")
 	}

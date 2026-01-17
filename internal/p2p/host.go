@@ -503,14 +503,14 @@ func (p *P2PHost) handleMessages() {
 			"session":  msg.SessionID,
 			"round":    msg.Round,
 			"data_len": len(msg.Data),
-		}).Info("handleMessages: dispatching message")
+		}).Debug("handleMessages: dispatching message")
 
 		if handler, ok := p.msgHandlers[msg.Type]; ok {
 			if err := handler(msg); err != nil {
 				p.log.WithError(err).WithField("type", msg.Type).Error("Failed to handle message")
 			}
 		} else {
-			p.log.WithField("type", msg.Type).Info("No handler registered for message type")
+			p.log.WithField("type", msg.Type).Debug("No handler registered for message type")
 		}
 	}
 }
@@ -537,11 +537,11 @@ func (p *P2PHost) handlePubSubMessages() {
 				"session":  msg.SessionID,
 				"round":    msg.Round,
 				"data_len": len(msg.Data),
-			}).Info("handlePubSubMessages: received message from PubSub manager")
+			}).Debug("handlePubSubMessages: received message from PubSub manager")
 
 			select {
 			case p.msgChan <- msg:
-				p.log.WithField("type", msg.Type).Info("Forwarded pubsub message to host message channel")
+				p.log.WithField("type", msg.Type).Debug("Forwarded pubsub message to host message channel")
 			case <-p.ctx.Done():
 				return
 			}
