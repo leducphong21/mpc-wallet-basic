@@ -1,14 +1,18 @@
 package api
 
 import (
-	"fmt"
 	"net/http"
-	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/leducphong21/mpc-core/internal/storage"
-	"github.com/leducphong21/mpc-core/pkg/types"
 )
+
+// CreateWalletRequest Yêu cầu tạo ví
+type CreateWalletRequest struct {
+	Name       string   `json:"name" binding:"required"`
+	Threshold  int      `json:"threshold" binding:"required,min=2"` // Số nút tối thiểu cần để ký, ít nhất là 2
+	TotalParts int      `json:"total_parts" binding:"required,min=2"`
+	PartyIDs   []string `json:"party_ids" binding:"required"`
+}
 
 func init() {
 	// register the route hook so server.setupRoutes will call it if present
@@ -19,13 +23,13 @@ func init() {
 
 // registerWalletRoutes - register wallet-related handlers
 func (s *Server) registerWalletRoutes(api *gin.RouterGroup) {
-	w := api.Group("/wallets")
+	wallets := api.Group("/wallets")
 	{
-		w.POST("", s.handleCreateOrUpdateWallet)
-		w.GET("", s.handleListWallets)
-		w.GET(":id", s.handleGetWallet)
-		w.GET("/address/:address", s.handleGetWalletByAddress)
-		w.DELETE(":id", s.handleDeleteWallet)
+		wallets.POST("", s.createWallet)
+		wallets.GET("", s.listWallets)
+		wallets.GET("/:id", s.getWallet)
+		wallets.DELETE("/:id", s.deleteWallet)
+		wallets.GET("/:id/address", s.getWalletAddress)
 	}
 }
 
@@ -34,144 +38,73 @@ func RegisterWalletRoutes(api *gin.RouterGroup, s *Server) {
 	s.registerWalletRoutes(api)
 }
 
-// helper to access wallet repo
-func (s *Server) getWalletRepo() *storage.WalletRepository {
-	return s.walletRepo
-}
-
-// POST /api/v1/wallets - create or update (upsert)
-func (s *Server) handleCreateOrUpdateWallet(c *gin.Context) {
-	r := s.getWalletRepo()
-	if r == nil {
-		errorResponse(c, http.StatusServiceUnavailable, "wallet repo not set")
+func (s *Server) createWallet(c *gin.Context) {
+	var req CreateWalletRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		errorResponse(c, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	var req types.WalletInfo
-	if err := c.BindJSON(&req); err != nil {
-		errorResponse(c, http.StatusBadRequest, "invalid request")
-		return
-	}
-	if req.ID == "" || req.Address == "" {
-		errorResponse(c, http.StatusBadRequest, "id and address are required")
-		return
-	}
-
-	// Set timestamps if not present; SaveWallet will update UpdatedAt
-	if req.CreatedAt.IsZero() {
-		req.CreatedAt = time.Now()
-	}
-
-	if err := r.SaveWallet(&req); err != nil {
-		s.log.WithField("wallet_id", req.ID).WithField("address", req.Address).Errorf("save wallet failed: %v", err)
-		errorResponse(c, http.StatusInternalServerError, fmt.Sprintf("save failed: %v", err))
-		return
-	}
-
-	// Log info only when wallet saved
-	s.log.WithField("wallet_id", req.ID).WithField("address", req.Address).Info("wallet saved")
-
-	successResponse(c, req)
-}
-
-// GET /api/v1/wallets
-func (s *Server) handleListWallets(c *gin.Context) {
-	r := s.getWalletRepo()
-	if r == nil {
-		errorResponse(c, http.StatusServiceUnavailable, "wallet repo not set")
-		return
-	}
-
-	list, err := r.ListWallets()
+	wallet, err := s.getWalletManager().CreateWallet(
+		c.Request.Context(),
+		req.Name,
+		req.Threshold,
+		req.TotalParts,
+		req.PartyIDs,
+	)
 	if err != nil {
-		s.log.Errorf("list wallets failed: %v", err)
-		errorResponse(c, http.StatusInternalServerError, "internal error")
+		errorResponse(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	successResponse(c, list)
+	successResponse(c, wallet)
 }
 
-// GET /api/v1/wallets/:id
-func (s *Server) handleGetWallet(c *gin.Context) {
-	id := c.Param("id")
-	if id == "" {
-		errorResponse(c, http.StatusBadRequest, "id is required")
-		return
-	}
-
-	r := s.getWalletRepo()
-	if r == nil {
-		errorResponse(c, http.StatusServiceUnavailable, "wallet repo not set")
-		return
-	}
-
-	w, err := r.GetWallet(id)
+// Liệt kê tất cả ví
+func (s *Server) listWallets(c *gin.Context) {
+	wallets, err := s.getWalletManager().ListWallets()
 	if err != nil {
-		s.log.WithField("wallet_id", id).Info("wallet not found")
-		errorResponse(c, http.StatusNotFound, "wallet not found")
+		errorResponse(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	successResponse(c, w)
+	successResponse(c, wallets)
 }
 
-// GET /api/v1/wallets/address/:address
-func (s *Server) handleGetWalletByAddress(c *gin.Context) {
-	address := c.Param("address")
-	if address == "" {
-		errorResponse(c, http.StatusBadRequest, "address is required")
-		return
-	}
+// Lấy ví
+func (s *Server) getWallet(c *gin.Context) {
+	walletID := c.Param("id")
 
-	r := s.getWalletRepo()
-	if r == nil {
-		errorResponse(c, http.StatusServiceUnavailable, "wallet repo not set")
-		return
-	}
-
-	w, err := r.GetWalletByAddress(address)
+	wallet, err := s.getWalletManager().GetWallet(walletID)
 	if err != nil {
-		s.log.WithField("address", address).Info("wallet not found by address")
-		errorResponse(c, http.StatusNotFound, "wallet not found")
+		errorResponse(c, http.StatusNotFound, err.Error())
 		return
 	}
 
-	successResponse(c, w)
+	successResponse(c, wallet)
 }
 
-// DELETE /api/v1/wallets/:id
-func (s *Server) handleDeleteWallet(c *gin.Context) {
-	id := c.Param("id")
-	if id == "" {
-		errorResponse(c, http.StatusBadRequest, "id is required")
+// Xóa ví
+func (s *Server) deleteWallet(c *gin.Context) {
+	walletID := c.Param("id")
+
+	if err := s.getWalletManager().DeleteWallet(walletID); err != nil {
+		errorResponse(c, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	r := s.getWalletRepo()
-	if r == nil {
-		errorResponse(c, http.StatusServiceUnavailable, "wallet repo not set")
-		return
-	}
+	successResponse(c, gin.H{"deleted": true})
+}
 
-	exists, err := r.WalletExists(id)
+// Lấy địa chỉ ví
+func (s *Server) getWalletAddress(c *gin.Context) {
+	walletID := c.Param("id")
+
+	address, err := s.getWalletManager().GetAddress(walletID)
 	if err != nil {
-		s.log.WithField("wallet_id", id).Errorf("wallet exists check failed: %v", err)
-		errorResponse(c, http.StatusInternalServerError, "internal error")
-		return
-	}
-	if !exists {
-		s.log.WithField("wallet_id", id).Info("delete attempted for non-existent wallet")
-		errorResponse(c, http.StatusNotFound, "wallet not found")
+		errorResponse(c, http.StatusNotFound, err.Error())
 		return
 	}
 
-	if err := r.DeleteWallet(id); err != nil {
-		s.log.WithField("wallet_id", id).Errorf("delete wallet failed: %v", err)
-		errorResponse(c, http.StatusInternalServerError, "internal error")
-		return
-	}
-
-	s.log.WithField("wallet_id", id).Info("wallet deleted")
-	successResponse(c, gin.H{"success": true})
+	successResponse(c, gin.H{"address": address})
 }
